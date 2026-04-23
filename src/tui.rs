@@ -1,5 +1,7 @@
 use crate::config::Tunnel;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
@@ -119,6 +121,27 @@ fn move_field(es: &mut EditState, delta: i32) {
     es.error = None;
 }
 
+/// Tunnel indices whose name fuzzy-matches `query` (all tunnels on empty query).
+fn filtered_indices(tunnels: &[TunnelInfo], query: &str, matcher: &SkimMatcherV2) -> Vec<usize> {
+    tunnels
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| query.is_empty() || matcher.fuzzy_match(&t.tunnel.name, query).is_some())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Move `selected` +/- `steps` positions within the filtered (visible) list,
+/// clamped at both ends. `selected` and the return value are absolute indices.
+fn move_selection(filtered: &[usize], selected: usize, steps: i32) -> usize {
+    if filtered.is_empty() {
+        return 0;
+    }
+    let pos = filtered.iter().position(|&i| i == selected).unwrap_or(0);
+    let next = (pos as i32 + steps).clamp(0, filtered.len() as i32 - 1) as usize;
+    filtered[next]
+}
+
 /// Apply the pending field, persist the working copy to ~/.ssh/config and
 /// refresh the tunnel list. Returns true when the edit was saved.
 fn save_edit(tunnels: &mut Vec<TunnelInfo>, selected: &mut usize, es: &mut EditState) -> bool {
@@ -184,31 +207,62 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     let mut status_msg = String::new();
     let mut scroll_offset = 0;
     let mut edit: Option<EditState> = None;
+    let mut is_searching = false;
+    let mut search_query = String::new();
+    let matcher = SkimMatcherV2::default();
+
     while !quit {
+        // Update filtered indices based on search query
+        let filtered: Vec<usize> = filtered_indices(&tunnels, &search_query, &matcher);
+
+        // Keep the selection inside the visible (filtered) list
+        if filtered.is_empty() {
+            selected = 0;
+        } else if !filtered.contains(&selected) {
+            selected = filtered[0];
+        }
+
         terminal.draw(|f| {
             let size = f.size();
-            // Add a top row for key bindings
-            let main_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Min(0)])
-                .split(size);
-            let keybinds = Paragraph::new(if edit.is_some() {
-                "tab/↑↓: field   enter: next/save   esc: cancel"
+            // Top rows: key bindings, plus a search bar while searching
+            let top_constraints: Vec<Constraint> = if is_searching {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ]
             } else {
-                "↑/↓: move   PgUp/PgDn: jump   e: edit   o: open   c: close   q: quit"
-            })
-            .block(Block::default());
-            f.render_widget(keybinds, main_chunks[0]);
+                vec![Constraint::Length(1), Constraint::Min(0)]
+            };
+            let top_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints(top_constraints)
+                .split(size);
+            let keybinds_text = if is_searching {
+                format!("Search: {}   (esc to exit)", search_query)
+            } else if edit.is_some() {
+                "tab/↑↓: field   enter: next/save   esc: cancel".to_string()
+            } else {
+                "↑/↓: move   PgUp/PgDn: jump   f: search   e: edit   o: open   c: close   q: quit"
+                    .to_string()
+            };
+            let keybinds = Paragraph::new(keybinds_text).block(Block::default());
+            f.render_widget(keybinds, top_chunks[0]);
+            if is_searching {
+                let search_bar = Paragraph::new(format!("> {}", search_query))
+                    .block(Block::default().title("Search"));
+                f.render_widget(search_bar, top_chunks[1]);
+            }
 
             let chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-                .split(main_chunks[1]);
-            // Left: tunnel list (scrollable)
-            let tunnel_items: Vec<ListItem> = tunnels
+                .split(top_chunks[if is_searching { 2 } else { 1 }]);
+            // Left: tunnel list (scrollable, filtered by the search query)
+            let tunnel_items: Vec<ListItem> = filtered
                 .iter()
-                .enumerate()
-                .map(|(i, t)| {
+                .map(|&i| {
+                    let t = &tunnels[i];
                     let style = if t.active {
                         Style::default().fg(Color::Green)
                     } else {
@@ -222,16 +276,20 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     ListItem::new(text).style(style)
                 })
                 .collect();
-            // Calculate visible window for scrolling
-            let list_height = chunks[0].height.saturating_sub(2) as usize; // minus borders
+            // Calculate visible window for scrolling (in filtered coordinates)
+            let list_height = chunks[0].height.saturating_sub(2) as usize;
             let total = tunnel_items.len();
-            if selected < scroll_offset {
-                scroll_offset = selected;
-            } else if selected >= scroll_offset + list_height {
-                scroll_offset = selected + 1 - list_height;
+            let selected_in_filtered = filtered
+                .iter()
+                .position(|&idx| idx == selected)
+                .unwrap_or(0);
+            if selected_in_filtered < scroll_offset {
+                scroll_offset = selected_in_filtered;
+            } else if selected_in_filtered >= scroll_offset + list_height {
+                scroll_offset = selected_in_filtered + 1 - list_height;
             }
             let end = (scroll_offset + list_height).min(total);
-            let visible_items = tunnel_items[scroll_offset..end].to_vec();
+            let visible_items = tunnel_items[scroll_offset.min(total)..end].to_vec();
             let tunnels_list = List::new(visible_items)
                 .block(Block::default().borders(Borders::ALL).title("Tunnels"));
             f.render_widget(tunnels_list, chunks[0]);
@@ -276,7 +334,7 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     .block(Block::default().borders(Borders::ALL).title("Details"));
                 f.render_widget(details_widget, right_chunks[0]);
             }
-            // Bottom right: status/placeholder (doubles as edit help/errors)
+            // Bottom right: status/placeholder (doubles as edit/search help)
             let bottom_text = if let Some(es) = &edit {
                 match &es.error {
                     Some(e) => format!("Error: {}", e),
@@ -332,27 +390,45 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     if clear_edit {
                         edit = None;
                     }
+                } else if is_searching {
+                    // Search mode: typing edits the query, the list filters live
+                    match key.code {
+                        KeyCode::Esc => {
+                            is_searching = false;
+                            search_query.clear();
+                        }
+                        KeyCode::Backspace => {
+                            search_query.pop();
+                        }
+                        KeyCode::Char(c)
+                            if matches!(
+                                key.modifiers,
+                                KeyModifiers::NONE | KeyModifiers::SHIFT
+                            ) =>
+                        {
+                            search_query.push(c);
+                        }
+                        _ => {}
+                    }
                 } else {
                     // Normal mode
                     match key.code {
                         KeyCode::Char('q') => quit = true,
                         KeyCode::Down => {
-                            if selected + 1 < tunnels.len() {
-                                selected += 1;
-                            }
+                            selected = move_selection(&filtered, selected, 1);
                         }
                         KeyCode::Up => {
-                            if selected > 0 {
-                                selected -= 1;
-                            }
+                            selected = move_selection(&filtered, selected, -1);
                         }
                         KeyCode::PageDown => {
-                            if !tunnels.is_empty() {
-                                selected = (selected + PAGE_JUMP).min(tunnels.len() - 1);
-                            }
+                            selected = move_selection(&filtered, selected, PAGE_JUMP as i32);
                         }
                         KeyCode::PageUp => {
-                            selected = selected.saturating_sub(PAGE_JUMP);
+                            selected = move_selection(&filtered, selected, -(PAGE_JUMP as i32));
+                        }
+                        KeyCode::Char('f') => {
+                            is_searching = true;
+                            search_query.clear();
                         }
                         KeyCode::Char('e') => {
                             if tunnels.is_empty() {
@@ -373,35 +449,44 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                             }
                         }
                         KeyCode::Char('o') => {
-                            let name = tunnels[selected].tunnel.name.clone();
-                            let was_active = tunnels[selected].active;
-                            if was_active {
-                                status_msg = format!("Tunnel '{}' already active", name);
+                            if tunnels.is_empty() {
+                                status_msg = "No tunnels available".to_string();
                             } else {
-                                match tunnels[selected].tunnel.open_tunnel() {
-                                    Ok(_) => {
-                                        tunnels[selected].active = true;
-                                        status_msg = format!("Opened tunnel '{}'", name);
-                                    }
-                                    Err(e) => {
-                                        status_msg = format!("Failed to open '{}': {}", name, e)
+                                let name = tunnels[selected].tunnel.name.clone();
+                                let was_active = tunnels[selected].active;
+                                if was_active {
+                                    status_msg = format!("Tunnel '{}' already active", name);
+                                } else {
+                                    match tunnels[selected].tunnel.open_tunnel() {
+                                        Ok(_) => {
+                                            tunnels[selected].active = true;
+                                            status_msg = format!("Opened tunnel '{}'", name);
+                                        }
+                                        Err(e) => {
+                                            status_msg = format!("Failed to open '{}': {}", name, e)
+                                        }
                                     }
                                 }
                             }
                         }
                         KeyCode::Char('c') => {
-                            let name = tunnels[selected].tunnel.name.clone();
-                            let was_active = tunnels[selected].active;
-                            if !was_active {
-                                status_msg = format!("Tunnel '{}' not active", name);
+                            if tunnels.is_empty() {
+                                status_msg = "No tunnels available".to_string();
                             } else {
-                                match tunnels[selected].tunnel.close_tunnel() {
-                                    Ok(_) => {
-                                        tunnels[selected].active = false;
-                                        status_msg = format!("Closed tunnel '{}'", name);
-                                    }
-                                    Err(e) => {
-                                        status_msg = format!("Failed to close '{}': {}", name, e)
+                                let name = tunnels[selected].tunnel.name.clone();
+                                let was_active = tunnels[selected].active;
+                                if !was_active {
+                                    status_msg = format!("Tunnel '{}' not active", name);
+                                } else {
+                                    match tunnels[selected].tunnel.close_tunnel() {
+                                        Ok(_) => {
+                                            tunnels[selected].active = false;
+                                            status_msg = format!("Closed tunnel '{}'", name);
+                                        }
+                                        Err(e) => {
+                                            status_msg =
+                                                format!("Failed to close '{}': {}", name, e)
+                                        }
                                     }
                                 }
                             }
@@ -504,5 +589,73 @@ mod tests {
         es.input = "yes".to_string();
         move_field(&mut es, 1);
         assert_eq!(es.field, FIELD_LABELS.len() - 1);
+    }
+
+    fn info(name: &str) -> TunnelInfo {
+        TunnelInfo {
+            tunnel: Tunnel {
+                name: name.to_string(),
+                ..Default::default()
+            },
+            active: false,
+        }
+    }
+
+    fn sample() -> Vec<TunnelInfo> {
+        vec![info("alpha"), info("bravo"), info("charlie")]
+    }
+
+    // --- fuzzy filtering ---
+
+    #[test]
+    fn test_filtered_indices_empty_query_keeps_order() {
+        let matcher = SkimMatcherV2::default();
+        assert_eq!(filtered_indices(&sample(), "", &matcher), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_filtered_indices_matches_and_excludes() {
+        let matcher = SkimMatcherV2::default();
+        assert_eq!(filtered_indices(&sample(), "ch", &matcher), vec![2]);
+        assert!(filtered_indices(&sample(), "zzz", &matcher).is_empty());
+    }
+
+    #[test]
+    fn test_filtered_indices_fuzzy_subsequence() {
+        let matcher = SkimMatcherV2::default();
+        // "ao" is a non-contiguous subsequence of "bravo" (b-r-a-v-o),
+        // but "alpha" has no 'o' and "charlie" has neither 'a' then 'o'
+        assert_eq!(filtered_indices(&sample(), "ao", &matcher), vec![1]);
+    }
+
+    // --- filtered navigation ---
+
+    #[test]
+    fn test_move_selection_clamps_at_ends() {
+        let filtered = vec![0, 1, 2];
+        assert_eq!(move_selection(&filtered, 0, -1), 0);
+        assert_eq!(move_selection(&filtered, 2, 1), 2);
+        assert_eq!(move_selection(&filtered, 1, -100), 0);
+        assert_eq!(move_selection(&filtered, 1, 100), 2);
+    }
+
+    #[test]
+    fn test_move_selection_skips_hidden_entries() {
+        // only indices 0 and 5 are visible
+        let filtered = vec![0, 5];
+        assert_eq!(move_selection(&filtered, 0, 1), 5);
+        assert_eq!(move_selection(&filtered, 5, -1), 0);
+    }
+
+    #[test]
+    fn test_move_selection_page_jump_within_filter() {
+        let filtered: Vec<usize> = (0..30).step_by(2).collect(); // evens only
+        assert_eq!(move_selection(&filtered, 0, PAGE_JUMP as i32), 20);
+        assert_eq!(move_selection(&filtered, 20, -(PAGE_JUMP as i32)), 0);
+    }
+
+    #[test]
+    fn test_move_selection_empty_filter_returns_zero() {
+        assert_eq!(move_selection(&[], 7, 1), 0);
     }
 }
