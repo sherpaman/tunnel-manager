@@ -1,7 +1,9 @@
 use regex::Regex;
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tunnel {
@@ -17,9 +19,35 @@ pub struct Tunnel {
     pub port: Option<u16>,
     pub identity_file: Option<String>,
     pub identities_only: bool,
+    /// SSH keepalive: seconds between keepalive probes (ServerAliveInterval).
+    /// A configured value of 0 is stored as None (it disables probes in ssh).
+    pub server_alive_interval: Option<u32>,
+    /// SSH keepalive: probes lost before the connection drops (ServerAliveCountMax).
+    /// ssh defaults it to 3 when a ServerAliveInterval is set; parsing
+    /// materializes that default into this field so the struct always shows
+    /// the effective value.
+    pub server_alive_count_max: Option<u32>,
+}
+
+/// Result of `Tunnel::verify_open`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Health {
+    /// The SSH control master backing the tunnel is running.
+    pub open: bool,
+    /// The local forwarded port accepts TCP connections (always true for
+    /// remote-forward-only tunnels, which have no local port to probe).
+    pub forward_ok: bool,
+    /// When this check ran.
+    pub checked_at: SystemTime,
+    /// Human-readable detail for the status panel.
+    pub detail: String,
 }
 
 impl Tunnel {
+    /// ssh's built-in default for ServerAliveCountMax, applied whenever a
+    /// ServerAliveInterval is configured (see ssh_config(5)).
+    pub const DEFAULT_ALIVE_COUNT_MAX: u32 = 3;
+
     fn socket_path(&self) -> PathBuf {
         PathBuf::from(format!("/tmp/tunnel-manager-{}.sock", self.name))
     }
@@ -44,9 +72,16 @@ impl Tunnel {
         (local_port, remote_forward, remote_port)
     }
 
+    /// ServerAliveCountMax in effect: ssh defaults it to 3 when keepalive
+    /// probes are enabled (i.e. a ServerAliveInterval is configured).
+    pub fn effective_alive_count_max(&self) -> Option<u32> {
+        self.server_alive_interval
+            .map(|_| self.server_alive_count_max.unwrap_or(Self::DEFAULT_ALIVE_COUNT_MAX))
+    }
+
     pub fn display_info(&self) -> String {
         format!(
-            "Local Port : {}\nRemote Host: {}\nRemote Port: {}\nUser       : {}\nHostname   : {}\nSSH Port   : {}\nIdentFile  : {}\nIdent. Only: {}",
+            "Local Port : {}\nRemote Host: {}\nRemote Port: {}\nUser       : {}\nHostname   : {}\nSSH Port   : {}\nIdentFile  : {}\nIdent. Only: {}\nAlive Intvl: {}\nAlive Max  : {}",
             self.local_port.map(|p| p.to_string()).as_deref().unwrap_or("-"),
             self.remote_forward.as_deref().unwrap_or("-"),
             self.remote_port.map(|p| p.to_string()).as_deref().unwrap_or("-"),
@@ -55,6 +90,8 @@ impl Tunnel {
             self.port.map(|p| p.to_string()).as_deref().unwrap_or("-"),
             self.identity_file.as_deref().unwrap_or("-"),
             if self.identities_only { "yes" } else { "no" },
+            self.server_alive_interval.map(|v| v.to_string()).as_deref().unwrap_or("-"),
+            self.effective_alive_count_max().map(|v| v.to_string()).as_deref().unwrap_or("-"),
         )
     }
 
@@ -105,10 +142,12 @@ impl Tunnel {
         }
     }
 
-    pub fn is_active(&self) -> bool {
+    /// Probe the control socket with `ssh -O check`. On failure, remove the
+    /// stale socket so a later open does not trip over it.
+    fn master_check(&self) -> Result<(), String> {
         let socket = self.socket_path();
         if !socket.exists() {
-            return false;
+            return Err("control socket missing".to_string());
         }
         let output = Command::new("ssh")
             .arg("-S")
@@ -118,19 +157,74 @@ impl Tunnel {
             .arg(&self.name)
             .output();
         match output {
+            Ok(out) if out.status.success() => Ok(()),
             Ok(out) => {
-                if out.status.success() {
-                    true
-                } else {
-                    let _ = fs::remove_file(&socket);
-                    false
-                }
-            }
-            Err(_) => {
                 let _ = fs::remove_file(&socket);
-                false
+                Err(format!(
+                    "control master not running: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&socket);
+                Err(format!("failed to probe {}: {}", self.name, e))
             }
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.master_check().is_ok()
+    }
+
+    /// Verify the tunnel is open: the SSH control master must be running and,
+    /// when a local forward is configured, the local port must be accepting
+    /// connections. Remote-forward-only tunnels have no local port to probe.
+    pub fn verify_open(&self) -> Health {
+        let checked_at = SystemTime::now();
+        match self.master_check() {
+            Err(e) => Health {
+                open: false,
+                forward_ok: false,
+                checked_at,
+                detail: e,
+            },
+            Ok(()) => match self.local_port {
+                Some(port) => {
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    match TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+                        Ok(_) => Health {
+                            open: true,
+                            forward_ok: true,
+                            checked_at,
+                            detail: format!("forward port {} accepting connections", port),
+                        },
+                        Err(e) => Health {
+                            open: true,
+                            forward_ok: false,
+                            checked_at,
+                            detail: format!(
+                                "forward port {} not accepting connections: {}",
+                                port, e
+                            ),
+                        },
+                    }
+                }
+                None => Health {
+                    open: true,
+                    forward_ok: true,
+                    checked_at,
+                    detail: "remote forward only: no local port to probe".to_string(),
+                },
+            },
+        }
+    }
+
+    /// When the tunnel was opened: the control socket is created by the SSH
+    /// master at connect time, so its modification time is the connection time.
+    pub fn connection_time(&self) -> Option<SystemTime> {
+        fs::metadata(self.socket_path())
+            .ok()
+            .and_then(|m| m.modified().ok())
     }
 
     pub fn list_active() -> Vec<String> {
@@ -185,17 +279,7 @@ impl Tunnel {
 
     fn parse_content(content: &str) -> Vec<Tunnel> {
         let mut tunnels = Vec::new();
-        let mut current_host: Option<String> = None;
-        let mut user: Option<String> = None;
-        let mut hostname: Option<String> = None;
-        let mut port: Option<u16> = None;
-        let mut identity_file: Option<String> = None;
-        let mut identities_only = false;
-        let mut local_port: Option<u16> = None;
-        let mut remote_forward: Option<String> = None;
-        let mut remote_port: Option<u16> = None;
-        let mut block_start = 0usize;
-        let mut block_end = 0usize;
+        let mut current: Option<Tunnel> = None;
 
         let host_re = Regex::new(r"(?i)^Host\s+(.+)$").unwrap();
         let user_re = Regex::new(r"(?i)^User\s+(.+)$").unwrap();
@@ -204,33 +288,21 @@ impl Tunnel {
         let identity_file_re = Regex::new(r"(?i)^IdentityFile\s+(.+)$").unwrap();
         let identities_only_re = Regex::new(r"(?i)^IdentitiesOnly\s+(.+)$").unwrap();
         let forward_re = Regex::new(r"(?i)^(LocalForward|RemoteForward)\s+(.+)$").unwrap();
+        let alive_interval_re = Regex::new(r"(?i)^ServerAliveInterval\s+(\d+)$").unwrap();
+        let alive_count_max_re = Regex::new(r"(?i)^ServerAliveCountMax\s+(\d+)$").unwrap();
 
-        let flush = |tunnels: &mut Vec<Tunnel>,
-                     host: &Option<String>,
-                     range: (usize, usize),
-                     local_port: Option<u16>,
-                     remote_forward: Option<String>,
-                     remote_port: Option<u16>,
-                     user: Option<String>,
-                     hostname: Option<String>,
-                     port: Option<u16>,
-                     identity_file: Option<String>,
-                     identities_only: bool| {
-            if let Some(name) = host {
-                if local_port.is_some() || remote_forward.is_some() {
-                    tunnels.push(Tunnel {
-                        name: name.clone(),
-                        block_range: range,
-                        local_port,
-                        remote_forward,
-                        remote_port,
-                        user,
-                        hostname,
-                        port,
-                        identity_file,
-                        identities_only,
-                    });
+        // Only hosts that carry at least one forward count as tunnels.
+        let flush = |tunnels: &mut Vec<Tunnel>, current: &Option<Tunnel>| {
+            if let Some(t) = current
+                && (t.local_port.is_some() || t.remote_forward.is_some())
+            {
+                let mut t = t.clone();
+                // Materialize ssh's default ServerAliveCountMax when probes
+                // are enabled but the count was left unset.
+                if t.server_alive_interval.is_some() && t.server_alive_count_max.is_none() {
+                    t.server_alive_count_max = Some(Self::DEFAULT_ALIVE_COUNT_MAX);
                 }
+                tunnels.push(t);
             }
         };
 
@@ -241,66 +313,45 @@ impl Tunnel {
             }
 
             if let Some(cap) = host_re.captures(line) {
-                flush(
-                    &mut tunnels,
-                    &current_host,
-                    (block_start, block_end),
-                    local_port,
-                    remote_forward.clone(),
-                    remote_port,
-                    user.clone(),
-                    hostname.clone(),
-                    port,
-                    identity_file.clone(),
-                    identities_only,
-                );
-                current_host = Some(cap[1].trim().to_string());
-                user = None;
-                hostname = None;
-                port = None;
-                identity_file = None;
-                identities_only = false;
-                local_port = None;
-                remote_forward = None;
-                remote_port = None;
-                block_start = i;
-                block_end = i;
-            } else if let Some(cap) = user_re.captures(line) {
-                user = Some(cap[1].trim().to_string());
-                block_end = i;
-            } else if let Some(cap) = hostname_re.captures(line) {
-                hostname = Some(cap[1].trim().to_string());
-                block_end = i;
-            } else if let Some(cap) = port_re.captures(line) {
-                port = cap[1].parse::<u16>().ok();
-                block_end = i;
-            } else if let Some(cap) = identity_file_re.captures(line) {
-                identity_file = Some(cap[1].trim().to_string());
-                block_end = i;
-            } else if let Some(cap) = identities_only_re.captures(line) {
-                identities_only = cap[1].trim().eq_ignore_ascii_case("yes");
-                block_end = i;
-            } else if let Some(cap) = forward_re.captures(line) {
-                let (lp, rf, rp) = Self::parse_forward(cap[2].trim());
-                local_port = lp;
-                remote_forward = rf;
-                remote_port = rp;
-                block_end = i;
+                flush(&mut tunnels, &current);
+                current = Some(Tunnel {
+                    name: cap[1].trim().to_string(),
+                    block_range: (i, i),
+                    ..Default::default()
+                });
+            } else if let Some(t) = current.as_mut() {
+                if let Some(cap) = user_re.captures(line) {
+                    t.user = Some(cap[1].trim().to_string());
+                    t.block_range.1 = i;
+                } else if let Some(cap) = hostname_re.captures(line) {
+                    t.hostname = Some(cap[1].trim().to_string());
+                    t.block_range.1 = i;
+                } else if let Some(cap) = port_re.captures(line) {
+                    t.port = cap[1].parse::<u16>().ok();
+                    t.block_range.1 = i;
+                } else if let Some(cap) = identity_file_re.captures(line) {
+                    t.identity_file = Some(cap[1].trim().to_string());
+                    t.block_range.1 = i;
+                } else if let Some(cap) = identities_only_re.captures(line) {
+                    t.identities_only = cap[1].trim().eq_ignore_ascii_case("yes");
+                    t.block_range.1 = i;
+                } else if let Some(cap) = forward_re.captures(line) {
+                    let (lp, rf, rp) = Self::parse_forward(cap[2].trim());
+                    t.local_port = lp;
+                    t.remote_forward = rf;
+                    t.remote_port = rp;
+                    t.block_range.1 = i;
+                } else if let Some(cap) = alive_interval_re.captures(line) {
+                    // 0 disables keepalive probes in ssh: treat it as unset.
+                    t.server_alive_interval = cap[1].parse::<u32>().ok().filter(|v| *v > 0);
+                    t.block_range.1 = i;
+                } else if let Some(cap) = alive_count_max_re.captures(line) {
+                    t.server_alive_count_max = cap[1].parse::<u32>().ok();
+                    t.block_range.1 = i;
+                }
             }
         }
-        flush(
-            &mut tunnels,
-            &current_host,
-            (block_start, block_end),
-            local_port,
-            remote_forward,
-            remote_port,
-            user,
-            hostname,
-            port,
-            identity_file,
-            identities_only,
-        );
+        flush(&mut tunnels, &current);
         tunnels
     }
 
@@ -319,6 +370,8 @@ impl Tunnel {
             "identitiesonly" => Some("IdentitiesOnly"),
             "localforward" => Some("LocalForward"),
             "remoteforward" => Some("RemoteForward"),
+            "serveraliveinterval" => Some("ServerAliveInterval"),
+            "serveralivecountmax" => Some("ServerAliveCountMax"),
             _ => None,
         }
     }
@@ -389,19 +442,34 @@ impl Tunnel {
             &updated.identity_file,
         );
 
-        if updated.port != original.port {
-            match last_of("Port") {
-                Some((i, ind)) => match updated.port {
-                    Some(p) => replaces.push((i, format!("{}Port {}", ind, p))),
+        // Same edit policy as set_scalar, for integer directives.
+        let mut set_numeric = |kw: &str, old: Option<u32>, new: Option<u32>| {
+            if old == new {
+                return;
+            }
+            match last_of(kw) {
+                Some((i, ind)) => match new {
+                    Some(v) => replaces.push((i, format!("{}{} {}", ind, kw, v))),
                     None => removes.push(i),
                 },
                 None => {
-                    if let Some(p) = updated.port {
-                        appends.push(format!("{}Port {}", indent_default, p));
+                    if let Some(v) = new {
+                        appends.push(format!("{}{} {}", indent_default, kw, v));
                     }
                 }
             }
-        }
+        };
+        set_numeric("Port", original.port.map(u32::from), updated.port.map(u32::from));
+        set_numeric(
+            "ServerAliveInterval",
+            original.server_alive_interval,
+            updated.server_alive_interval,
+        );
+        set_numeric(
+            "ServerAliveCountMax",
+            original.server_alive_count_max,
+            updated.server_alive_count_max,
+        );
 
         if updated.identities_only != original.identities_only {
             let val = if updated.identities_only { "yes" } else { "no" };
@@ -579,6 +647,8 @@ mod tests {
             port: Some(22),
             identity_file: Some("~/.ssh/id_rsa".to_string()),
             identities_only: true,
+            server_alive_interval: Some(60),
+            server_alive_count_max: Some(3),
         };
         let info = t.display_info();
         assert!(info.contains("Local Port : 8080"));
@@ -589,6 +659,8 @@ mod tests {
         assert!(info.contains("SSH Port   : 22"));
         assert!(info.contains("IdentFile  : ~/.ssh/id_rsa"));
         assert!(info.contains("Ident. Only: yes"));
+        assert!(info.contains("Alive Intvl: 60"));
+        assert!(info.contains("Alive Max  : 3"));
     }
 
     #[test]
@@ -603,6 +675,8 @@ mod tests {
         assert!(info.contains("SSH Port   : -"));
         assert!(info.contains("IdentFile  : -"));
         assert!(info.contains("Ident. Only: no"));
+        assert!(info.contains("Alive Intvl: -"));
+        assert!(info.contains("Alive Max  : -"));
     }
 
     #[test]
@@ -694,6 +768,81 @@ Host my-tunnel
         let tunnels = Tunnel::parse_content(content);
         assert_eq!(tunnels.len(), 1);
         assert!(!tunnels[0].identities_only);
+    }
+
+    #[test]
+    fn test_parse_content_server_alive_directives() {
+        let content = "\
+Host my-tunnel
+    LocalForward 8080 remote:80
+    serveraliveinterval 60
+    ServerAliveCountMax 3
+";
+        let tunnels = Tunnel::parse_content(content);
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0].server_alive_interval, Some(60));
+        assert_eq!(tunnels[0].server_alive_count_max, Some(3));
+    }
+
+    #[test]
+    fn test_parse_content_server_alive_absent_is_none() {
+        let content = "\
+Host my-tunnel
+    LocalForward 8080 remote:80
+";
+        let tunnels = Tunnel::parse_content(content);
+        assert_eq!(tunnels[0].server_alive_interval, None);
+        assert_eq!(tunnels[0].server_alive_count_max, None);
+    }
+
+    #[test]
+    fn test_parse_content_materializes_alive_count_max_default() {
+        // ssh defaults ServerAliveCountMax to 3 when probes are enabled
+        let content = "\
+Host my-tunnel
+    LocalForward 8080 remote:80
+    ServerAliveInterval 60
+";
+        let tunnels = Tunnel::parse_content(content);
+        assert_eq!(tunnels[0].server_alive_interval, Some(60));
+        assert_eq!(tunnels[0].server_alive_count_max, Some(3));
+    }
+
+    #[test]
+    fn test_parse_content_alive_count_max_without_interval_stays_none() {
+        // no probes are sent without an interval, so no default applies
+        // (the parsed directive is kept, but the effective value is None)
+        let content = "\
+Host my-tunnel
+    LocalForward 8080 remote:80
+    ServerAliveCountMax 5
+";
+        let tunnels = Tunnel::parse_content(content);
+        assert_eq!(tunnels[0].server_alive_interval, None);
+        assert_eq!(tunnels[0].effective_alive_count_max(), None);
+    }
+
+    #[test]
+    fn test_parse_content_zero_interval_disables_keepalive() {
+        // ssh treats ServerAliveInterval 0 as "off": store it as unset
+        let content = "\
+Host my-tunnel
+    LocalForward 8080 remote:80
+    ServerAliveInterval 0
+";
+        let tunnels = Tunnel::parse_content(content);
+        assert_eq!(tunnels[0].server_alive_interval, None);
+        assert_eq!(tunnels[0].server_alive_count_max, None);
+    }
+
+    #[test]
+    fn test_effective_alive_count_max() {
+        let mut t = make_tunnel("test");
+        assert_eq!(t.effective_alive_count_max(), None);
+        t.server_alive_interval = Some(60);
+        assert_eq!(t.effective_alive_count_max(), Some(3));
+        t.server_alive_count_max = Some(8);
+        assert_eq!(t.effective_alive_count_max(), Some(8));
     }
 
     #[test]
@@ -892,5 +1041,78 @@ Host beta
         let beta = reparsed.iter().find(|x| x.name == "beta").unwrap();
         assert_eq!(beta.local_port, Some(9090));
         assert_eq!(beta.remote_forward.as_deref(), Some("localhost"));
+    }
+
+    // --- ServerAlive directives in rewrite_block ---
+
+    #[test]
+    fn test_rewrite_block_appends_server_alive_directives() {
+        let t = sample_tunnel("beta");
+        let mut updated = t.clone();
+        updated.server_alive_interval = Some(30);
+        updated.server_alive_count_max = Some(2);
+        let out = Tunnel::rewrite_block(sample_config(), t.block_range, &t, &updated);
+        assert!(out.contains("    ServerAliveInterval 30"));
+        assert!(out.contains("    ServerAliveCountMax 2"));
+        let reparsed = Tunnel::parse_content(&out);
+        let beta = reparsed.iter().find(|x| x.name == "beta").unwrap();
+        assert_eq!(beta.server_alive_interval, Some(30));
+        assert_eq!(beta.server_alive_count_max, Some(2));
+    }
+
+    #[test]
+    fn test_rewrite_block_edits_and_clears_server_alive_directives() {
+        let content = "\
+Host keep-tunnel
+    LocalForward 8080 remote:80
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+";
+        let t = Tunnel::parse_content(content).remove(0);
+        assert_eq!(t.server_alive_interval, Some(60));
+        assert_eq!(t.server_alive_count_max, Some(3));
+        let mut updated = t.clone();
+        updated.server_alive_interval = Some(15);
+        updated.server_alive_count_max = None;
+        let out = Tunnel::rewrite_block(content, t.block_range, &t, &updated);
+        // edited in place, not duplicated; cleared one removed
+        assert!(out.contains("    ServerAliveInterval 15"));
+        assert_eq!(out.matches("ServerAliveInterval").count(), 1);
+        assert!(!out.contains("ServerAliveCountMax"));
+        let reparsed = Tunnel::parse_content(&out).remove(0);
+        assert_eq!(reparsed.server_alive_interval, Some(15));
+        // with probes still enabled, ssh's default re-materializes as 3
+        assert_eq!(reparsed.server_alive_count_max, Some(3));
+    }
+
+    // --- verify_open / connection_time ---
+
+    #[test]
+    fn test_verify_open_nonexistent_tunnel_is_closed() {
+        let t = Tunnel {
+            name: "definitely_nonexistent_tunnel".to_string(),
+            ..Default::default()
+        };
+        let h = t.verify_open();
+        assert!(!h.open);
+        assert!(!h.forward_ok);
+        assert!(h.detail.contains("control socket missing"));
+        assert!(t.connection_time().is_none());
+    }
+
+    #[test]
+    fn test_verify_open_stale_socket_reports_closed_and_cleans_up() {
+        use std::path::PathBuf;
+        let name = "test-stale-verify-cleanup";
+        let socket = PathBuf::from(format!("/tmp/tunnel-manager-{}.sock", name));
+        std::fs::write(&socket, b"").unwrap();
+        let t = Tunnel {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        assert!(t.connection_time().is_some());
+        let h = t.verify_open();
+        assert!(!h.open);
+        assert!(!socket.exists(), "stale socket must be removed");
     }
 }

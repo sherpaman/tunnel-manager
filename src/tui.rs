@@ -1,17 +1,18 @@
-use crate::config::Tunnel;
+use crate::config::{Health, Tunnel};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use std::io;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Number of rows the list jumps when PageUp/PageDown is pressed.
 const PAGE_JUMP: usize = 10;
 
 /// Editable form fields, in display order. Indices map to getters/setters below.
-const FIELD_LABELS: [&str; 8] = [
+const FIELD_LABELS: [&str; 10] = [
     "Local Port",
     "Remote Host",
     "Remote Port",
@@ -20,11 +21,19 @@ const FIELD_LABELS: [&str; 8] = [
     "SSH Port",
     "IdentFile",
     "Ident. Only",
+    "Alive Intvl",
+    "Alive Max",
 ];
 
 pub struct TunnelInfo {
     pub tunnel: Tunnel,
     pub active: bool,
+    /// Last health verification, populated for tunnels with a
+    /// ServerAliveInterval while the TUI runs.
+    pub health: Option<Health>,
+    /// Deadline for this tunnel's next health check (checked every
+    /// ServerAliveInterval seconds while it is open; None means due now).
+    pub next_check: Option<Instant>,
 }
 
 struct EditState {
@@ -43,7 +52,9 @@ fn field_value(t: &Tunnel, i: usize) -> String {
         4 => t.hostname.clone().unwrap_or_default(),
         5 => t.port.map(|p| p.to_string()).unwrap_or_default(),
         6 => t.identity_file.clone().unwrap_or_default(),
-        _ => if t.identities_only { "yes" } else { "no" }.to_string(),
+        7 => if t.identities_only { "yes" } else { "no" }.to_string(),
+        8 => t.server_alive_interval.map(|v| v.to_string()).unwrap_or_default(),
+        _ => t.server_alive_count_max.map(|v| v.to_string()).unwrap_or_default(),
     }
 }
 
@@ -92,7 +103,7 @@ fn apply_field(t: &mut Tunnel, i: usize, input: &str) -> Result<(), String> {
             }
         }
         6 => t.identity_file = opt_string(s),
-        _ => {
+        7 => {
             if s.eq_ignore_ascii_case("yes") {
                 t.identities_only = true;
             } else if s.is_empty() || s.eq_ignore_ascii_case("no") {
@@ -101,8 +112,60 @@ fn apply_field(t: &mut Tunnel, i: usize, input: &str) -> Result<(), String> {
                 return Err("Ident. Only must be 'yes' or 'no'".to_string());
             }
         }
+        8 => {
+            t.server_alive_interval = if s.is_empty() {
+                None
+            } else {
+                Some(
+                    s.parse::<u32>()
+                        .map_err(|_| "Alive Intvl must be a number of seconds (e.g. 60)")?,
+                )
+            }
+        }
+        _ => {
+            t.server_alive_count_max = if s.is_empty() {
+                None
+            } else {
+                Some(
+                    s.parse::<u32>()
+                        .map_err(|_| "Alive Max must be a number of missed probes (e.g. 3)")?,
+                )
+            }
+        }
     }
     Ok(())
+}
+
+/// Health label and color for the keepalive status summary panel.
+fn health_status(ti: &TunnelInfo) -> (&'static str, Color) {
+    match &ti.health {
+        Some(h) if !h.open => ("DOWN", Color::Red),
+        Some(h) if h.forward_ok => ("HEALTHY", Color::Green),
+        Some(_) => ("DEGRADED", Color::Yellow),
+        None if ti.active => ("VERIFYING", Color::Yellow),
+        None => ("CLOSED", Color::Gray),
+    }
+}
+
+/// Next health-check deadline for a keepalive tunnel: a check runs every
+/// ServerAliveInterval seconds, mirroring ssh's own probe cadence. None
+/// when keepalive is not configured.
+fn next_check_deadline(t: &Tunnel, now: Instant) -> Option<Instant> {
+    t.server_alive_interval
+        .map(|secs| now + Duration::from_secs(secs as u64))
+}
+
+/// Format a duration as "HH:MM:SS", prefixed with "Nd " when a day or more.
+fn format_elapsed(d: Duration) -> String {
+    let total = d.as_secs();
+    let (days, rem) = (total / 86_400, total % 86_400);
+    let (h, rem) = (rem / 3_600, rem % 3_600);
+    let (m, s) = (rem / 60, rem % 60);
+    if days > 0 {
+        format!("{}d {:02}:{:02}:{:02}", days, h, m, s)
+    } else {
+        format!("{:02}:{:02}:{:02}", h, m, s)
+    }
 }
 
 /// Validate the current field's input, then move to field +/- `delta`.
@@ -156,22 +219,35 @@ fn save_edit(tunnels: &mut Vec<TunnelInfo>, selected: &mut usize, es: &mut EditS
         return false;
     }
     // Re-parse: block ranges go stale once the file changed. Keep the active
-    // flags we already know without re-probing every socket.
+    // flags, health samples and check schedules we already know without
+    // re-probing every socket.
     match Tunnel::parse_ssh_config() {
         Ok(fresh) => {
-            let active_by_name: Vec<(String, bool)> = tunnels
+            let prev: Vec<(String, bool, Option<Health>, Option<Instant>)> = tunnels
                 .iter()
-                .map(|ti| (ti.tunnel.name.clone(), ti.active))
+                .map(|ti| {
+                    (
+                        ti.tunnel.name.clone(),
+                        ti.active,
+                        ti.health.clone(),
+                        ti.next_check,
+                    )
+                })
                 .collect();
             *tunnels = fresh
                 .into_iter()
-                .map(|t| TunnelInfo {
-                    active: active_by_name
+                .map(|t| {
+                    let (active, health, next_check) = prev
                         .iter()
-                        .find(|(n, _)| *n == t.name)
-                        .map(|(_, a)| *a)
-                        .unwrap_or(false),
-                    tunnel: t,
+                        .find(|(n, ..)| *n == t.name)
+                        .map(|(_, a, h, nc)| (*a, h.clone(), *nc))
+                        .unwrap_or((false, None, None));
+                    TunnelInfo {
+                        active,
+                        health,
+                        next_check,
+                        tunnel: t,
+                    }
                 })
                 .collect();
             if !tunnels.is_empty() {
@@ -212,6 +288,25 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     let matcher = SkimMatcherV2::default();
 
     while !quit {
+        // Verify open tunnels that configure a keepalive interval, each on
+        // its own ServerAliveInterval cadence, feeding the status summary
+        // in the bottom-right panel. Closed tunnels are never probed.
+        let now = Instant::now();
+        for ti in tunnels.iter_mut() {
+            if !ti.active || ti.tunnel.server_alive_interval.is_none() {
+                continue;
+            }
+            if let Some(due) = ti.next_check
+                && due > now
+            {
+                continue;
+            }
+            ti.next_check = next_check_deadline(&ti.tunnel, now);
+            let health = ti.tunnel.verify_open();
+            // A failed check closes the tunnel, which also stops its checks.
+            ti.active = health.open;
+            ti.health = Some(health);
+        }
         // Update filtered indices based on search query
         let filtered: Vec<usize> = filtered_indices(&tunnels, &search_query, &matcher);
 
@@ -334,19 +429,53 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     .block(Block::default().borders(Borders::ALL).title("Details"));
                 f.render_widget(details_widget, right_chunks[0]);
             }
-            // Bottom right: status/placeholder (doubles as edit/search help)
-            let bottom_text = if let Some(es) = &edit {
+            // Bottom right: keepalive status summary for the selected tunnel,
+            // doubling as edit help / action feedback / placeholder.
+            let bottom_lines: Vec<Line> = if let Some(es) = &edit {
                 match &es.error {
-                    Some(e) => format!("Error: {}", e),
-                    None => "enter: apply field and move on   esc: cancel edit".to_string(),
+                    Some(e) => vec![Line::styled(
+                        format!("Error: {}", e),
+                        Style::default().fg(Color::Red),
+                    )],
+                    None => vec![Line::from("enter: apply field and move on   esc: cancel edit")],
                 }
+            } else if let Some(ti) = tunnels
+                .get(selected)
+                .filter(|ti| ti.tunnel.server_alive_interval.is_some())
+            {
+                let (label, color) = health_status(ti);
+                let mut lines = vec![
+                    Line::from(format!("Tunnel   : {}", ti.tunnel.name)),
+                    Line::styled(format!("Status   : {}", label), Style::default().fg(color)),
+                ];
+                if let Some(ct) = ti.tunnel.connection_time()
+                    && let Ok(up) = SystemTime::now().duration_since(ct)
+                {
+                    lines.push(Line::from(format!("Connected: for {}", format_elapsed(up))));
+                }
+                if let Some(h) = &ti.health {
+                    if let Ok(since) = h.checked_at.elapsed() {
+                        lines.push(Line::from(format!("Last chk : {} ago", format_elapsed(since))));
+                    }
+                    lines.push(Line::from(format!("Detail   : {}", h.detail)));
+                }
+                lines.push(Line::from(format!(
+                    "KeepAlive: probe every {}s, drop after {} missed",
+                    ti.tunnel.server_alive_interval.unwrap_or(0),
+                    ti.tunnel
+                        .effective_alive_count_max()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "default".to_string()),
+                )));
+                lines
             } else if status_msg.is_empty() {
-                "[Future features here]".to_string()
+                vec![Line::from("[Future features here]")]
             } else {
-                status_msg.clone()
+                vec![Line::from(status_msg.clone())]
             };
-            let placeholder = Paragraph::new(bottom_text)
-                .block(Block::default().borders(Borders::ALL).title("Placeholder"));
+            let placeholder = Paragraph::new(bottom_lines)
+                .wrap(Wrap { trim: true })
+                .block(Block::default().borders(Borders::ALL).title("Status"));
             f.render_widget(placeholder, right_chunks[1]);
         })?;
         if event::poll(std::time::Duration::from_millis(200))? {
@@ -459,7 +588,17 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                                 } else {
                                     match tunnels[selected].tunnel.open_tunnel() {
                                         Ok(_) => {
-                                            tunnels[selected].active = true;
+                                            // Verify right away so the status
+                                            // summary has data before the next poll.
+                                            let health =
+                                                tunnels[selected].tunnel.verify_open();
+                                            let next_check = next_check_deadline(
+                                                &tunnels[selected].tunnel,
+                                                Instant::now(),
+                                            );
+                                            tunnels[selected].active = health.open;
+                                            tunnels[selected].health = Some(health);
+                                            tunnels[selected].next_check = next_check;
                                             status_msg = format!("Opened tunnel '{}'", name);
                                         }
                                         Err(e) => {
@@ -481,6 +620,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                                     match tunnels[selected].tunnel.close_tunnel() {
                                         Ok(_) => {
                                             tunnels[selected].active = false;
+                                            tunnels[selected].health = None;
+                                            tunnels[selected].next_check = None;
                                             status_msg = format!("Closed tunnel '{}'", name);
                                         }
                                         Err(e) => {
@@ -528,13 +669,15 @@ mod tests {
     #[test]
     fn test_field_value_round_trips_empty_as_none() {
         let mut t = Tunnel::default();
-        for i in 0..FIELD_LABELS.len() - 1 {
-            assert_eq!(field_value(&t, i), "");
+        for i in 0..FIELD_LABELS.len() {
+            if i == 7 {
+                // boolean field renders as yes/no instead of empty
+                assert_eq!(field_value(&t, i), "no");
+            } else {
+                assert_eq!(field_value(&t, i), "");
+            }
             apply_field(&mut t, i, "").unwrap();
         }
-        // boolean field renders as yes/no instead of empty
-        assert_eq!(field_value(&t, 7), "no");
-        apply_field(&mut t, 7, "").unwrap();
         assert_eq!(t, Tunnel::default());
     }
 
@@ -558,6 +701,20 @@ mod tests {
         apply_field(&mut t, 7, "no").unwrap();
         assert!(!t.identities_only);
         assert!(apply_field(&mut t, 7, "maybe").is_err());
+    }
+
+    #[test]
+    fn test_apply_field_server_alive_options() {
+        let mut t = Tunnel::default();
+        assert!(apply_field(&mut t, 8, "abc").is_err());
+        apply_field(&mut t, 8, "60").unwrap();
+        assert_eq!(t.server_alive_interval, Some(60));
+        apply_field(&mut t, 9, "3").unwrap();
+        assert_eq!(t.server_alive_count_max, Some(3));
+        // empty input clears back to "not configured"
+        apply_field(&mut t, 8, "").unwrap();
+        apply_field(&mut t, 9, "").unwrap();
+        assert_eq!(t, Tunnel::default());
     }
 
     #[test]
@@ -586,7 +743,7 @@ mod tests {
         move_field(&mut es, -1);
         assert_eq!(es.field, 0);
         es.field = FIELD_LABELS.len() - 1;
-        es.input = "yes".to_string();
+        es.input = "3".to_string();
         move_field(&mut es, 1);
         assert_eq!(es.field, FIELD_LABELS.len() - 1);
     }
@@ -598,6 +755,8 @@ mod tests {
                 ..Default::default()
             },
             active: false,
+            health: None,
+            next_check: None,
         }
     }
 
@@ -657,5 +816,51 @@ mod tests {
     #[test]
     fn test_move_selection_empty_filter_returns_zero() {
         assert_eq!(move_selection(&[], 7, 1), 0);
+    }
+
+    // --- health summary ---
+
+    #[test]
+    fn test_health_status_transitions() {
+        let mut ti = info("alpha");
+        assert_eq!(health_status(&ti).0, "CLOSED");
+
+        ti.active = true;
+        assert_eq!(health_status(&ti).0, "VERIFYING");
+
+        ti.health = Some(Health {
+            open: true,
+            forward_ok: true,
+            checked_at: SystemTime::now(),
+            detail: "forward port 8080 accepting connections".to_string(),
+        });
+        assert_eq!(health_status(&ti).0, "HEALTHY");
+
+        ti.health.as_mut().unwrap().forward_ok = false;
+        assert_eq!(health_status(&ti).0, "DEGRADED");
+
+        ti.health.as_mut().unwrap().open = false;
+        assert_eq!(health_status(&ti).0, "DOWN");
+    }
+
+    #[test]
+    fn test_next_check_deadline_follows_interval() {
+        let now = Instant::now();
+        let mut t = Tunnel::default();
+        // no keepalive configured: no scheduled checks
+        assert_eq!(next_check_deadline(&t, now), None);
+        // otherwise check cadence mirrors ServerAliveInterval
+        t.server_alive_interval = Some(30);
+        assert_eq!(
+            next_check_deadline(&t, now),
+            Some(now + Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn test_format_elapsed() {
+        assert_eq!(format_elapsed(Duration::from_secs(45)), "00:00:45");
+        assert_eq!(format_elapsed(Duration::from_secs(3_723)), "01:02:03");
+        assert_eq!(format_elapsed(Duration::from_secs(90_061)), "1d 01:01:01");
     }
 }

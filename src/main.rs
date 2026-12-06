@@ -84,7 +84,12 @@ fn main() {
                     .into_iter()
                     .map(|t| {
                         let is_active = active.contains(&t.name);
-                        TunnelInfo { tunnel: t, active: is_active }
+                        TunnelInfo {
+                            tunnel: t,
+                            active: is_active,
+                            health: None,
+                            next_check: None,
+                        }
                     })
                     .collect();
                 let _ = run_tui(tunnel_infos);
@@ -119,6 +124,25 @@ fn test_open_and_close_tunnel() {
     let close_result = tunnel.close_tunnel();
     assert!(close_result.is_ok(), "Failed to close: {:?}", close_result);
     assert!(!tunnel.is_active());
+}
+
+#[test]
+fn test_verify_open_while_tunnel_is_open() {
+    // Same assumption as test_open_and_close_tunnel: a Host in ~/.ssh/config.
+    // Use the last tunnel so the parallel test on the first one doesn't clash.
+    let tunnels = Tunnel::parse_ssh_config().expect("Failed to parse config");
+    let tunnel = tunnels.last().expect("No tunnels in config");
+    let _ = tunnel.close_tunnel();
+    assert!(tunnel.verify_open().detail.contains("control socket missing"));
+    tunnel.open_tunnel().expect("Failed to open");
+    let health = tunnel.verify_open();
+    assert!(health.open, "control master should be running: {}", health.detail);
+    if tunnel.local_port.is_some() {
+        assert!(health.forward_ok, "forward port should listen: {}", health.detail);
+    }
+    assert!(tunnel.connection_time().is_some());
+    tunnel.close_tunnel().expect("Failed to close");
+    assert!(!tunnel.verify_open().open);
 }
 
 #[test]
