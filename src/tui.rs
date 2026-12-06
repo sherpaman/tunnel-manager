@@ -5,6 +5,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use std::io;
 
+/// Number of rows the list jumps when PageUp/PageDown is pressed.
+const PAGE_JUMP: usize = 10;
+
 pub struct TunnelInfo {
     pub tunnel: Tunnel,
     pub active: bool,
@@ -34,7 +37,9 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(1), Constraint::Min(0)])
                 .split(size);
-            let keybinds = Paragraph::new("o: open   c: close   q: quit").block(Block::default());
+            let keybinds =
+                Paragraph::new("↑/↓: move   PgUp/PgDn: jump   o: open   c: close   q: quit")
+                    .block(Block::default());
             f.render_widget(keybinds, main_chunks[0]);
 
             let chunks = Layout::default()
@@ -109,6 +114,14 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                         if selected > 0 {
                             selected -= 1;
                         }
+                    }
+                    KeyCode::PageDown => {
+                        if !tunnels.is_empty() {
+                            selected = (selected + PAGE_JUMP).min(tunnels.len() - 1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(PAGE_JUMP);
                     }
                     KeyCode::Char('o') => {
                         let name = tunnels[selected].tunnel.name.clone();
