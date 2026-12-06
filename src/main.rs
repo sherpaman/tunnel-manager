@@ -70,14 +70,7 @@ fn main() {
         Commands::Close { name } => {
             let tunnel = Tunnel {
                 name,
-                local_port: None,
-                remote_forward: None,
-                remote_port: None,
-                user: None,
-                hostname: None,
-                port: None,
-                identity_file: None,
-                identities_only: false,
+                ..Default::default()
             };
             match tunnel.close_tunnel() {
                 Ok(_) => println!("Done"),
@@ -105,14 +98,7 @@ fn main() {
 fn test_is_active_false_for_nonexistent() {
     let tunnel = Tunnel {
         name: "definitely_nonexistent_tunnel".to_string(),
-        local_port: None,
-        remote_forward: None,
-        remote_port: None,
-        user: None,
-        hostname: None,
-        port: None,
-        identity_file: None,
-        identities_only: false,
+        ..Default::default()
     };
     assert!(!tunnel.is_active());
 }
@@ -161,14 +147,7 @@ fn test_is_active_stale_socket_removed() {
     assert!(socket.exists());
     let tunnel = Tunnel {
         name: name.to_string(),
-        local_port: None,
-        remote_forward: None,
-        remote_port: None,
-        user: None,
-        hostname: None,
-        port: None,
-        identity_file: None,
-        identities_only: false,
+        ..Default::default()
     };
     assert!(!tunnel.is_active());
     assert!(!socket.exists(), "stale socket must be removed");
@@ -190,14 +169,7 @@ fn test_list_active_cleans_stale_sockets() {
 fn test_close_tunnel_no_socket_returns_error() {
     let tunnel = Tunnel {
         name: "definitely_nonexistent_tunnel".to_string(),
-        local_port: None,
-        remote_forward: None,
-        remote_port: None,
-        user: None,
-        hostname: None,
-        port: None,
-        identity_file: None,
-        identities_only: false,
+        ..Default::default()
     };
     assert!(tunnel.close_tunnel().is_err());
 }
@@ -206,14 +178,7 @@ fn test_close_tunnel_no_socket_returns_error() {
 fn test_open_tunnel_bad_host_returns_error() {
     let tunnel = Tunnel {
         name: "definitely_nonexistent_tunnel_host_xyz".to_string(),
-        local_port: None,
-        remote_forward: None,
-        remote_port: None,
-        user: None,
-        hostname: None,
-        port: None,
-        identity_file: None,
-        identities_only: false,
+        ..Default::default()
     };
     assert!(tunnel.open_tunnel().is_err());
 }
