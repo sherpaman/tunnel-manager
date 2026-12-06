@@ -205,6 +205,16 @@ fn move_selection(filtered: &[usize], selected: usize, steps: i32) -> usize {
     filtered[next]
 }
 
+/// Scroll offset (in filtered coordinates) for a `height`-row panel showing
+/// `total` items, keeping the selected item as vertically centered as
+/// possible: clamped at the list's start/end so no blank rows appear.
+fn center_offset(selected: usize, total: usize, height: usize) -> usize {
+    if total == 0 || height == 0 {
+        return 0;
+    }
+    selected.saturating_sub(height / 2).min(total.saturating_sub(height))
+}
+
 /// Apply the pending field, persist the working copy to ~/.ssh/config and
 /// refresh the tunnel list. Returns true when the edit was saved.
 fn save_edit(tunnels: &mut Vec<TunnelInfo>, selected: &mut usize, es: &mut EditState) -> bool {
@@ -281,7 +291,6 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     let mut selected = 0;
     let mut quit = false;
     let mut status_msg = String::new();
-    let mut scroll_offset = 0;
     let mut edit: Option<EditState> = None;
     let mut is_searching = false;
     let mut search_query = String::new();
@@ -360,8 +369,10 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     let t = &tunnels[i];
                     let style = if t.active {
                         Style::default().fg(Color::Green)
-                    } else {
+                    } else if i == selected {
                         Style::default().fg(Color::Gray)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
                     };
                     let marker = if t.active { "●" } else { "○" };
                     let mut text = format!("{} {}", marker, t.tunnel.name);
@@ -371,18 +382,16 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     ListItem::new(text).style(style)
                 })
                 .collect();
-            // Calculate visible window for scrolling (in filtered coordinates)
+            // Visible window (in filtered coordinates): keep the selection as
+            // close to the vertical center of the panel as possible, pinning
+            // the window to the list's start/end near the extremes.
             let list_height = chunks[0].height.saturating_sub(2) as usize;
             let total = tunnel_items.len();
             let selected_in_filtered = filtered
                 .iter()
                 .position(|&idx| idx == selected)
                 .unwrap_or(0);
-            if selected_in_filtered < scroll_offset {
-                scroll_offset = selected_in_filtered;
-            } else if selected_in_filtered >= scroll_offset + list_height {
-                scroll_offset = selected_in_filtered + 1 - list_height;
-            }
+            let scroll_offset = center_offset(selected_in_filtered, total, list_height);
             let end = (scroll_offset + list_height).min(total);
             let visible_items = tunnel_items[scroll_offset.min(total)..end].to_vec();
             let tunnels_list = List::new(visible_items)
@@ -816,6 +825,40 @@ mod tests {
     #[test]
     fn test_move_selection_empty_filter_returns_zero() {
         assert_eq!(move_selection(&[], 7, 1), 0);
+    }
+
+    // --- centered scrolling ---
+
+    #[test]
+    fn test_center_offset_keeps_selection_centered() {
+        // 10-row panel, 30 items: mid-list selections sit mid-window
+        assert_eq!(center_offset(15, 30, 10), 10);
+        assert_eq!(center_offset(20, 30, 10), 15);
+        // selection lands at the exact center for even heights
+        let off = center_offset(15, 30, 10);
+        assert_eq!(15 - off, 10 / 2);
+    }
+
+    #[test]
+    fn test_center_offset_pins_to_list_ends() {
+        // near the top: window pinned to the list start, selection walks down
+        assert_eq!(center_offset(0, 30, 10), 0);
+        assert_eq!(center_offset(3, 30, 10), 0);
+        assert_eq!(center_offset(5, 30, 10), 0);
+        // near the bottom: window pinned to the list end, selection at bottom
+        assert_eq!(center_offset(29, 30, 10), 20);
+        assert_eq!(center_offset(25, 30, 10), 20);
+        // window never scrolls past the list, selection stays visible
+        assert!(center_offset(29, 30, 10) + 10 >= 30);
+        assert!(center_offset(0, 30, 10) <= 0);
+    }
+
+    #[test]
+    fn test_center_offset_degenerate_cases() {
+        assert_eq!(center_offset(0, 0, 10), 0);
+        assert_eq!(center_offset(2, 5, 0), 0);
+        // list shorter than the panel: no scrolling at all
+        assert_eq!(center_offset(4, 5, 10), 0);
     }
 
     // --- health summary ---
