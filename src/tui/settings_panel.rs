@@ -3,8 +3,8 @@
 //! lists, which can be created, modified and deleted here. Changes are
 //! saved to ~/.config/tunnel-manager/config.json as soon as they are made.
 
-use super::bundle::{BundleMode, member_style, port_conflict, preset_line};
-use super::{TunnelInfo, center_offset, centered_rect};
+use super::bundle::{BundleMode, member_style, preset_line};
+use super::{TunnelInfo, center_offset, centered_rect, port_conflict};
 use crate::config::Tunnel;
 use crate::settings::{Preset, Settings, port_collision};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -96,9 +96,10 @@ fn internal_collision(preset: &Preset, tunnels: &[TunnelInfo]) -> Option<String>
 }
 
 fn port_label(t: &Tunnel) -> String {
-    match t.local_port {
-        Some(p) => format!(":{}", p),
-        None => "remote fwd".to_string(),
+    match (t.local_port, t.is_remote_forward) {
+        (Some(p), false) => format!(":{}", p),
+        (Some(p), true) => format!("remote :{}", p),
+        (None, _) => "remote fwd".to_string(),
     }
 }
 

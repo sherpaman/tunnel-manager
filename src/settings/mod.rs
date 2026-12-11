@@ -147,12 +147,12 @@ impl Settings {
 }
 
 /// The member of a preset already using `candidate`'s local port, if any.
-/// Tunnels without a local port (remote forwards) never collide.
+/// Remote forwards bind no local port, so they never collide.
 pub fn port_collision<'a>(members: &[&'a Tunnel], candidate: &Tunnel) -> Option<&'a Tunnel> {
-    let port = candidate.local_port?;
+    let port = candidate.local_bind_port()?;
     members
         .iter()
-        .find(|m| m.name != candidate.name && m.local_port == Some(port))
+        .find(|m| m.name != candidate.name && m.local_bind_port() == Some(port))
         .copied()
 }
 
@@ -317,5 +317,17 @@ mod tests {
         assert!(port_collision(&members, &tunnel("other-remote", None)).is_none());
         // a tunnel never collides with itself
         assert!(port_collision(&members, &db).is_none());
+    }
+
+    #[test]
+    fn test_port_collision_ignores_remote_forwards() {
+        // RemoteForward 5432 binds on the remote host: no local clash
+        let remote_db = Tunnel {
+            is_remote_forward: true,
+            ..tunnel("remote-db", Some(5432))
+        };
+        let db = tunnel("db", Some(5432));
+        assert!(port_collision(&[&remote_db], &db).is_none());
+        assert!(port_collision(&[&db], &remote_db).is_none());
     }
 }

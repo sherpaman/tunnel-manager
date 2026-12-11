@@ -14,6 +14,9 @@ pub struct Tunnel {
     pub local_port: Option<u16>,
     pub remote_forward: Option<String>,
     pub remote_port: Option<u16>,
+    /// The forward is a RemoteForward: `local_port` then holds the port
+    /// bound on the remote host, not on this machine.
+    pub is_remote_forward: bool,
     pub user: Option<String>,
     pub hostname: Option<String>,
     pub port: Option<u16>,
@@ -70,6 +73,17 @@ impl Tunnel {
             (Some(parts[1].to_string()), None)
         };
         (local_port, remote_forward, remote_port)
+    }
+
+    /// Port bound on this machine while the tunnel is open (its LocalForward
+    /// port). RemoteForward tunnels bind on the remote host, so they cannot
+    /// collide with other tunnels locally.
+    pub fn local_bind_port(&self) -> Option<u16> {
+        if self.is_remote_forward {
+            None
+        } else {
+            self.local_port
+        }
     }
 
     /// ServerAliveCountMax in effect: ssh defaults it to 3 when keepalive
@@ -337,6 +351,7 @@ impl Tunnel {
                     t.block_range.1 = i;
                 } else if let Some(cap) = forward_re.captures(line) {
                     let (lp, rf, rp) = Self::parse_forward(cap[2].trim());
+                    t.is_remote_forward = cap[1].eq_ignore_ascii_case("RemoteForward");
                     t.local_port = lp;
                     t.remote_forward = rf;
                     t.remote_port = rp;
@@ -642,6 +657,7 @@ mod tests {
             local_port: Some(8080),
             remote_forward: Some("remote-host".to_string()),
             remote_port: Some(80),
+            is_remote_forward: false,
             user: Some("alice".to_string()),
             hostname: Some("example.com".to_string()),
             port: Some(22),
@@ -932,6 +948,22 @@ Host beta
         assert_eq!(tunnels[0].block_range, (1, 8));
         // beta: Host line at index 10 through RemoteForward at index 11
         assert_eq!(tunnels[1].block_range, (10, 11));
+    }
+
+    #[test]
+    fn test_parse_content_records_forward_kind() {
+        let tunnels = Tunnel::parse_content(sample_config());
+        let alpha = &tunnels[0];
+        assert!(!alpha.is_remote_forward);
+        assert_eq!(alpha.local_bind_port(), Some(8080));
+        // RemoteForward's port is bound on the remote host, not locally
+        let beta = &tunnels[1];
+        assert!(beta.is_remote_forward);
+        assert_eq!(beta.local_port, Some(9090));
+        assert_eq!(beta.local_bind_port(), None);
+        // keyword match is case-insensitive like the rest of ssh_config
+        let lower = Tunnel::parse_content("Host g\n    remoteforward 1 h:2\n");
+        assert!(lower[0].is_remote_forward);
     }
 
     // --- rewrite_block ---

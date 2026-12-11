@@ -275,6 +275,32 @@ fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
     }
 }
 
+/// The open tunnel already bound to the local port of the closed tunnel
+/// `name`: opening `name` would fail, so the TUI shows it in red and refuses
+/// to open it. None when `name` is open, unknown or has no local port.
+fn port_conflict<'a>(tunnels: &'a [TunnelInfo], name: &str) -> Option<&'a TunnelInfo> {
+    let ti = tunnels.iter().find(|t| t.tunnel.name == name)?;
+    if ti.active {
+        return None;
+    }
+    let port = ti.tunnel.local_bind_port()?;
+    tunnels
+        .iter()
+        .find(|o| o.active && o.tunnel.name != name && o.tunnel.local_bind_port() == Some(port))
+}
+
+/// Why `name` cannot be opened right now, for the status panel.
+fn port_conflict_msg(tunnels: &[TunnelInfo], name: &str) -> Option<String> {
+    port_conflict(tunnels, name).map(|other| {
+        format!(
+            "Cannot open '{}': local port {} is in use by open tunnel '{}'",
+            name,
+            other.tunnel.local_port.unwrap_or_default(),
+            other.tunnel.name
+        )
+    })
+}
+
 /// Open `ti`'s tunnel and verify it right away, so the status summary has
 /// data before the next poll.
 fn open_info(ti: &mut TunnelInfo) -> Result<(), String> {
@@ -485,6 +511,14 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     let t = &tunnels[i];
                     let style = if t.active {
                         Style::default().fg(Color::Green)
+                    } else if port_conflict(&tunnels, &t.tunnel.name).is_some() {
+                        // Its local port is held by an open tunnel: can't open
+                        let red = Style::default().fg(Color::Red);
+                        if i == selected {
+                            red.add_modifier(Modifier::BOLD)
+                        } else {
+                            red
+                        }
                     } else if i == selected {
                         Style::default().fg(Color::Gray)
                     } else {
@@ -545,11 +579,15 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                 );
                 f.render_widget(form, right_chunks[0]);
             } else if let Some(t) = current.map(|i| &tunnels[i]) {
-                let details = format!(
-                    "Status     : {}\n{}",
-                    if t.active { "ACTIVE" } else { "INACTIVE" },
-                    t.tunnel.display_info(),
-                );
+                let status = match port_conflict(&tunnels, &t.tunnel.name) {
+                    _ if t.active => "ACTIVE".to_string(),
+                    Some(other) => format!(
+                        "BLOCKED (local port in use by open tunnel '{}')",
+                        other.tunnel.name
+                    ),
+                    None => "INACTIVE".to_string(),
+                };
+                let details = format!("Status     : {}\n{}", status, t.tunnel.display_info());
                 let details_widget = Paragraph::new(details)
                     .block(Block::default().borders(Borders::ALL).title("Details"));
                 f.render_widget(details_widget, right_chunks[0]);
@@ -730,6 +768,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                                 let was_active = tunnels[selected].active;
                                 if was_active {
                                     status_msg = format!("Tunnel '{}' already active", name);
+                                } else if let Some(msg) = port_conflict_msg(&tunnels, &name) {
+                                    status_msg = msg;
                                 } else {
                                     match open_info(&mut tunnels[selected]) {
                                         Ok(()) => {
@@ -1041,6 +1081,57 @@ mod tests {
         assert_eq!(center_offset(2, 5, 0), 0);
         // list shorter than the panel: no scrolling at all
         assert_eq!(center_offset(4, 5, 10), 0);
+    }
+
+    // --- local port conflicts with open tunnels ---
+
+    fn with_port(name: &str, port: u16, active: bool) -> TunnelInfo {
+        let mut ti = info(name);
+        ti.tunnel.local_port = Some(port);
+        ti.active = active;
+        ti
+    }
+
+    #[test]
+    fn test_port_conflict_blocks_closed_tunnels_on_held_ports() {
+        let tunnels = vec![
+            with_port("db", 5432, false),
+            with_port("db-staging", 5432, true),
+            with_port("web", 8080, false),
+            info("no-forward"),
+        ];
+        let other = port_conflict(&tunnels, "db").expect("db is blocked");
+        assert_eq!(other.tunnel.name, "db-staging");
+        let msg = port_conflict_msg(&tunnels, "db").unwrap();
+        assert!(msg.contains("5432") && msg.contains("'db-staging'"), "{}", msg);
+        // open tunnels, free ports, tunnels without a port, unknown names
+        assert!(port_conflict(&tunnels, "db-staging").is_none());
+        assert!(port_conflict_msg(&tunnels, "web").is_none());
+        assert!(port_conflict(&tunnels, "no-forward").is_none());
+        assert!(port_conflict(&tunnels, "ghost").is_none());
+    }
+
+    #[test]
+    fn test_port_conflict_clears_when_holder_closes() {
+        let mut tunnels = vec![with_port("a", 9000, false), with_port("b", 9000, true)];
+        assert!(port_conflict(&tunnels, "a").is_some());
+        tunnels[1].active = false;
+        assert!(port_conflict(&tunnels, "a").is_none());
+        assert!(port_conflict(&tunnels, "b").is_none());
+    }
+
+    #[test]
+    fn test_port_conflict_ignores_remote_forwards() {
+        // RemoteForward 5432 binds on the remote host: no local clash
+        let mut remote = with_port("remote-db", 5432, true);
+        remote.tunnel.is_remote_forward = true;
+        let tunnels = vec![with_port("db", 5432, false), remote];
+        assert!(port_conflict(&tunnels, "db").is_none());
+
+        let mut remote = with_port("remote-db", 5432, false);
+        remote.tunnel.is_remote_forward = true;
+        let tunnels = vec![with_port("db", 5432, true), remote];
+        assert!(port_conflict(&tunnels, "remote-db").is_none());
     }
 
     // --- health summary ---

@@ -66,7 +66,10 @@ cargo test
 ## TUI Guide
 
 Start it with `tunnel-manager tui` (or `cargo run -- tui`). The screen shows the
-tunnel list on the left (a green `●` means the tunnel is open, `○` closed), the
+tunnel list on the left (a green `●` means the tunnel is open, `○` closed; a
+closed tunnel shown in **red** uses the same local port as an open tunnel, so it
+cannot be opened until that tunnel is closed — `RemoteForward` tunnels bind on
+the remote host and never clash locally), the
 details or edit form on the top right, and a status panel on the bottom right.
 
 Keys in normal mode:

@@ -1,7 +1,7 @@
 //! "b" (bundle) popup: lists the pre-sets with their codes; typing a code
 //! opens (or, after tab, closes) every tunnel of that pre-set.
 
-use super::{TunnelInfo, center_offset, centered_rect, close_info, open_info};
+use super::{TunnelInfo, center_offset, centered_rect, close_info, open_info, port_conflict};
 use crate::settings::{CodeMatch, Preset, Settings};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
@@ -26,20 +26,6 @@ pub struct BundlePopup {
     selected: usize,
     mode: BundleMode,
     error: Option<String>,
-}
-
-/// The open tunnel already bound to the local port of the closed tunnel
-/// `name`: opening `name` would fail. None when `name` is open, unknown or
-/// has no local port.
-pub fn port_conflict<'a>(tunnels: &'a [TunnelInfo], name: &str) -> Option<&'a TunnelInfo> {
-    let ti = tunnels.iter().find(|t| t.tunnel.name == name)?;
-    if ti.active {
-        return None;
-    }
-    let port = ti.tunnel.local_port?;
-    tunnels
-        .iter()
-        .find(|o| o.active && o.tunnel.name != name && o.tunnel.local_port == Some(port))
 }
 
 /// True when some tunnel of `preset` cannot be opened because an open
