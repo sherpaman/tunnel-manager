@@ -4,7 +4,7 @@ mod settings_panel;
 use crate::config::{Health, Tunnel};
 use crate::settings::Settings;
 use bundle::{BundleOutcome, BundlePopup, run_preset};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -211,6 +211,48 @@ fn move_selection(filtered: &[usize], selected: usize, steps: i32) -> usize {
     filtered[next]
 }
 
+/// Fuzzy-search state: `query` filters the tunnel list whenever it is
+/// non-empty; `typing` means keystrokes edit the query.
+#[derive(Debug, Default)]
+struct Search {
+    typing: bool,
+    query: String,
+}
+
+impl Search {
+    /// The filter is on screen: being typed, or applied and kept.
+    fn active(&self) -> bool {
+        self.typing || !self.query.is_empty()
+    }
+
+    /// Key handling while typing the query. Text edits the query; the
+    /// navigation keys move the selection within the `filtered` list; enter
+    /// keeps the filter and hands the keyboard back to normal mode, so
+    /// o/c/e/... act on the filtered entries; esc drops the filter. Returns
+    /// the new selection (an absolute index).
+    fn typing_key(&mut self, key: KeyEvent, filtered: &[usize], selected: usize) -> usize {
+        match key.code {
+            KeyCode::Esc => {
+                self.typing = false;
+                self.query.clear();
+            }
+            KeyCode::Enter => self.typing = false,
+            KeyCode::Backspace => {
+                self.query.pop();
+            }
+            KeyCode::Down => return move_selection(filtered, selected, 1),
+            KeyCode::Up => return move_selection(filtered, selected, -1),
+            KeyCode::PageDown => return move_selection(filtered, selected, PAGE_JUMP as i32),
+            KeyCode::PageUp => return move_selection(filtered, selected, -(PAGE_JUMP as i32)),
+            KeyCode::Char(c) if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                self.query.push(c);
+            }
+            _ => {}
+        }
+        selected
+    }
+}
+
 /// Scroll offset (in filtered coordinates) for a `height`-row panel showing
 /// `total` items, keeping the selected item as vertically centered as
 /// possible: clamped at the list's start/end so no blank rows appear.
@@ -330,8 +372,7 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     let mut quit = false;
     let mut status_msg = String::new();
     let mut edit: Option<EditState> = None;
-    let mut is_searching = false;
-    let mut search_query = String::new();
+    let mut search = Search::default();
     let matcher = SkimMatcherV2::default();
     // Personal settings (pre-sets) from ~/.config/tunnel-manager/config.json,
     // edited in the F1 overlay and used by the "b" bundle popup.
@@ -367,7 +408,7 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
             ti.health = Some(health);
         }
         // Update filtered indices based on search query
-        let filtered: Vec<usize> = filtered_indices(&tunnels, &search_query, &matcher);
+        let filtered: Vec<usize> = filtered_indices(&tunnels, &search.query, &matcher);
 
         // Keep the selection inside the visible (filtered) list
         if filtered.is_empty() {
@@ -375,11 +416,14 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
         } else if !filtered.contains(&selected) {
             selected = filtered[0];
         }
+        // The selected tunnel, None when the filter hides every tunnel.
+        let current: Option<usize> = (!filtered.is_empty()).then_some(selected);
 
         terminal.draw(|f| {
             let size = f.size();
-            // Top rows: key bindings, plus a search bar while searching
-            let top_constraints: Vec<Constraint> = if is_searching {
+            // Top rows: key bindings, plus a search bar while a filter is
+            // being typed or applied
+            let top_constraints: Vec<Constraint> = if search.active() {
                 vec![
                     Constraint::Length(1),
                     Constraint::Length(1),
@@ -396,26 +440,44 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                 "Settings   (esc/F1 to close)".to_string()
             } else if bundle_ui.is_some() {
                 "Pre-sets: type a code   (esc to cancel)".to_string()
-            } else if is_searching {
-                format!("Search: {}   (esc to exit)", search_query)
+            } else if search.typing {
+                "type to filter   ↑/↓ PgUp/PgDn: move   enter: apply, then o/c/e act on the list   esc: clear"
+                    .to_string()
             } else if edit.is_some() {
                 "tab/↑↓: field   enter: next/save   esc: cancel".to_string()
+            } else if search.active() {
+                "↑/↓ PgUp/PgDn: move   f: filter   esc: clear filter   e: edit   o: open   c: close   b: bundle   F1: settings   q: quit"
+                    .to_string()
             } else {
                 "↑/↓: move   PgUp/PgDn: jump   f: search   e: edit   o: open   c: close   b: bundle   F1: settings   q: quit"
                     .to_string()
             };
             let keybinds = Paragraph::new(keybinds_text).block(Block::default());
             f.render_widget(keybinds, top_chunks[0]);
-            if is_searching {
-                let search_bar = Paragraph::new(format!("> {}", search_query))
-                    .block(Block::default().title("Search"));
-                f.render_widget(search_bar, top_chunks[1]);
+            if search.active() {
+                let label = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let bar = if search.typing {
+                    Line::from(vec![
+                        Span::styled("Search: ", label),
+                        Span::raw(format!("{}_", search.query)),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled("Filter: ", label),
+                        Span::raw(search.query.clone()),
+                        Span::styled(
+                            format!("   ({} of {} shown)", filtered.len(), tunnels.len()),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ])
+                };
+                f.render_widget(Paragraph::new(bar), top_chunks[1]);
             }
 
             let chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-                .split(top_chunks[if is_searching { 2 } else { 1 }]);
+                .split(top_chunks[if search.active() { 2 } else { 1 }]);
             // Left: tunnel list (scrollable, filtered by the search query)
             let tunnel_items: Vec<ListItem> = filtered
                 .iter()
@@ -482,7 +544,7 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                         .title(format!("Edit {}", es.working.name)),
                 );
                 f.render_widget(form, right_chunks[0]);
-            } else if let Some(t) = tunnels.get(selected) {
+            } else if let Some(t) = current.map(|i| &tunnels[i]) {
                 let details = format!(
                     "Status     : {}\n{}",
                     if t.active { "ACTIVE" } else { "INACTIVE" },
@@ -502,8 +564,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     )],
                     None => vec![Line::from("enter: apply field and move on   esc: cancel edit")],
                 }
-            } else if let Some(ti) = tunnels
-                .get(selected)
+            } else if let Some(ti) = current
+                .map(|i| &tunnels[i])
                 .filter(|ti| ti.tunnel.server_alive_interval.is_some())
             {
                 let (label, color) = health_status(ti);
@@ -608,26 +670,10 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                     if clear_edit {
                         edit = None;
                     }
-                } else if is_searching {
-                    // Search mode: typing edits the query, the list filters live
-                    match key.code {
-                        KeyCode::Esc => {
-                            is_searching = false;
-                            search_query.clear();
-                        }
-                        KeyCode::Backspace => {
-                            search_query.pop();
-                        }
-                        KeyCode::Char(c)
-                            if matches!(
-                                key.modifiers,
-                                KeyModifiers::NONE | KeyModifiers::SHIFT
-                            ) =>
-                        {
-                            search_query.push(c);
-                        }
-                        _ => {}
-                    }
+                } else if search.typing {
+                    // Search mode: typing edits the query and the list filters
+                    // live; arrows/PgUp/PgDn browse the filtered list.
+                    selected = search.typing_key(key, &filtered, selected);
                 } else {
                     // Normal mode
                     match key.code {
@@ -644,10 +690,9 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                         KeyCode::PageUp => {
                             selected = move_selection(&filtered, selected, -(PAGE_JUMP as i32));
                         }
-                        KeyCode::Char('f') => {
-                            is_searching = true;
-                            search_query.clear();
-                        }
+                        // Resume typing, keeping the applied filter (if any)
+                        KeyCode::Char('f') => search.typing = true,
+                        KeyCode::Esc => search.query.clear(),
                         KeyCode::F(1) => {
                             settings_ui = Some(SettingsPanel::new(settings_path.clone()));
                         }
@@ -660,8 +705,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                             }
                         }
                         KeyCode::Char('e') => {
-                            if tunnels.is_empty() {
-                                status_msg = "No tunnels to edit".to_string();
+                            if current.is_none() {
+                                status_msg = "No tunnel selected".to_string();
                             } else if tunnels[selected].active {
                                 status_msg = format!(
                                     "'{}' is active — close it before editing",
@@ -678,8 +723,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                             }
                         }
                         KeyCode::Char('o') => {
-                            if tunnels.is_empty() {
-                                status_msg = "No tunnels available".to_string();
+                            if current.is_none() {
+                                status_msg = "No tunnel selected".to_string();
                             } else {
                                 let name = tunnels[selected].tunnel.name.clone();
                                 let was_active = tunnels[selected].active;
@@ -698,8 +743,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                             }
                         }
                         KeyCode::Char('c') => {
-                            if tunnels.is_empty() {
-                                status_msg = "No tunnels available".to_string();
+                            if current.is_none() {
+                                status_msg = "No tunnel selected".to_string();
                             } else {
                                 let name = tunnels[selected].tunnel.name.clone();
                                 let was_active = tunnels[selected].active;
@@ -902,6 +947,66 @@ mod tests {
     #[test]
     fn test_move_selection_empty_filter_returns_zero() {
         assert_eq!(move_selection(&[], 7, 1), 0);
+    }
+
+    // --- search mode ---
+
+    fn press(search: &mut Search, filtered: &[usize], selected: usize, code: KeyCode) -> usize {
+        search.typing_key(KeyEvent::new(code, KeyModifiers::NONE), filtered, selected)
+    }
+
+    #[test]
+    fn test_search_typing_navigates_filtered_list() {
+        let mut search = Search {
+            typing: true,
+            query: "a".to_string(),
+        };
+        let filtered: Vec<usize> = (0..30).step_by(3).collect(); // 0, 3, ..., 27
+        let mut sel = press(&mut search, &filtered, 0, KeyCode::Down);
+        assert_eq!(sel, 3);
+        sel = press(&mut search, &filtered, sel, KeyCode::Up);
+        assert_eq!(sel, 0);
+        sel = press(&mut search, &filtered, sel, KeyCode::PageDown);
+        assert_eq!(sel, 27); // clamped to the last match
+        sel = press(&mut search, &filtered, sel, KeyCode::PageUp);
+        assert_eq!(sel, 0);
+        // navigation leaves the query and typing mode untouched
+        assert!(search.typing);
+        assert_eq!(search.query, "a");
+    }
+
+    #[test]
+    fn test_search_typing_edits_query() {
+        let mut search = Search {
+            typing: true,
+            query: String::new(),
+        };
+        // letters that are commands in normal mode are query text here
+        for c in ['o', 'c', 'e', 'q'] {
+            press(&mut search, &[], 0, KeyCode::Char(c));
+        }
+        assert_eq!(search.query, "oceq");
+        press(&mut search, &[], 0, KeyCode::Backspace);
+        assert_eq!(search.query, "oce");
+        assert!(search.typing);
+    }
+
+    #[test]
+    fn test_search_enter_keeps_filter_esc_drops_it() {
+        let mut search = Search {
+            typing: true,
+            query: "db".to_string(),
+        };
+        assert_eq!(press(&mut search, &[4, 7], 7, KeyCode::Enter), 7);
+        assert!(!search.typing);
+        assert_eq!(search.query, "db");
+        assert!(search.active(), "applied filter stays on screen");
+
+        search.typing = true;
+        press(&mut search, &[4, 7], 7, KeyCode::Esc);
+        assert!(!search.typing);
+        assert!(search.query.is_empty());
+        assert!(!search.active());
     }
 
     // --- centered scrolling ---

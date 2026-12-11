@@ -75,13 +75,20 @@ Keys in normal mode:
 | --- | --- |
 | `↑` / `↓` | Move the selection |
 | `PgUp` / `PgDn` | Jump 10 entries |
-| `f` | Fuzzy search: type to filter the list, `esc` to leave |
+| `f` | Fuzzy search: type to filter the list (see below) |
+| `esc` | Clear an applied search filter |
 | `o` | Open the selected tunnel (SSH control master + forwarding) |
 | `c` | Close the selected tunnel |
 | `e` | Edit the selected tunnel (closed tunnels only) |
 | `b` | Bundle: open or close all the tunnels of a pre-set by typing its code |
 | `F1` | Settings (pre-set lists) |
 | `q` | Quit |
+
+In **search mode** (`f`) typing filters the list live, and `↑`/`↓`/`PgUp`/`PgDn`
+move the selection within the filtered entries. `enter` applies the filter: it
+stays on screen (`Filter: … (N of M shown)`) while the normal keys work again, so
+`o`/`c`/`e` open, close and edit the filtered tunnels. `f` refines the applied
+filter, `esc` clears it.
 
 In **edit mode** use `tab`/`↑`/`↓` to move between fields and `enter` to apply a
 field and move to the next one; on the last field `enter` saves the changes back
