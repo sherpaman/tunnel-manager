@@ -21,7 +21,31 @@ anywhere:
 tunnel-manager tui
 ```
 
-To install the latest development branch instead, add `--branch dev`.
+### Installing another branch, tag or commit
+
+`cargo install --git` builds the default branch (`master`). To try the
+development branch instead:
+```
+cargo install --git https://github.com/sherpaman/tunnel-manager --branch dev --force
+```
+`--force` replaces a `tunnel-manager` already installed from another branch.
+Use `--tag <tag>` or `--rev <commit-sha>` instead of `--branch` to pin a tag or
+an exact commit. To go back to `master`, run the first command again with
+`--force`.
+
+### Installing from a local checkout
+
+To test local changes, including branches that are not pushed yet, run this from
+the repository root; it installs the working tree as it is, uncommitted changes
+included:
+```
+cargo install --path . --force
+```
+To install a local branch without checking it out, point `--git` at the local
+repository (this builds the branch's last commit, ignoring uncommitted changes):
+```
+cargo install --git /path/to/tunnel-manager --branch <branch> --force
+```
 
 ## Getting Started
 
