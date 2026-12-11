@@ -1,5 +1,6 @@
 mod config;
 mod manager;
+mod settings;
 mod tui;
 
 use clap::{Parser, Subcommand};

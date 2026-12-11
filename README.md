@@ -60,7 +60,8 @@ cargo test
 - `src/config/mod.rs`: Parses SSH config for tunnel definitions
 - `src/manager/mod.rs`: Manages SSH tunnel processes
 - `src/main.rs`: CLI entry point
-- `src/tui.rs`: Terminal UI (if implemented)
+- `src/settings/mod.rs`: Personal settings (pre-sets) in `~/.config/tunnel-manager/config.json`
+- `src/tui.rs`: Terminal UI; `src/tui/settings_panel.rs` (F1 overlay) and `src/tui/bundle.rs` (`b` popup)
 
 ## TUI Guide
 
@@ -78,6 +79,8 @@ Keys in normal mode:
 | `o` | Open the selected tunnel (SSH control master + forwarding) |
 | `c` | Close the selected tunnel |
 | `e` | Edit the selected tunnel (closed tunnels only) |
+| `b` | Bundle: open or close all the tunnels of a pre-set by typing its code |
+| `F1` | Settings (pre-set lists) |
 | `q` | Quit |
 
 In **edit mode** use `tab`/`↑`/`↓` to move between fields and `enter` to apply a
@@ -90,6 +93,41 @@ that defines `ServerAliveInterval` and it shows a live summary — `HEALTHY` /
 `DEGRADED` / `DOWN`, connection uptime, time of the last check and the keepalive
 settings. Open tunnels are verified every `ServerAliveInterval` seconds; closed
 ones are not probed.
+
+### Pre-sets (tunnel bundles)
+
+A pre-set is a named list of tunnels that are opened or closed together.
+
+- **Manage them** with `F1`: the settings panel lists the setting categories
+  on the left (`Pre-set lists`) and their content on the right. Press `enter`
+  to enter the list, then `n` to create a pre-set, `enter`/`e` to edit one and
+  `d` to delete it (asks for confirmation). In the editor, `tab` moves between
+  the code, name and tunnel list; on the tunnel list `a` adds a tunnel (type to
+  filter) and `d` removes one; `enter` or `ctrl+s` saves, `esc` discards.
+  A tunnel whose local port is already used by another tunnel of the same list
+  cannot be added.
+- **Codes**: each pre-set gets a code, by default the next free integer
+  (`1`, `2`, ...). Codes can be edited and must be unique.
+- **Use them** with `b`: the popup lists the pre-sets with their codes; typing
+  a code opens all of its tunnels at once (when one code is a prefix of
+  another, e.g. `1` and `10`, press `enter` to pick the shorter one). Use
+  `↑`/`↓` + `enter` to pick one from the list instead. The action bar at the
+  top of the popup switches between **Open all** and **Close all** (`tab`, or
+  `←`/`→`): in close mode the same code closes every open tunnel of the
+  pre-set. A pre-set shown in **yellow** contains a tunnel whose local port is
+  held by another open tunnel: that tunnel is skipped when opening, the others
+  are opened. Already open tunnels are left alone.
+
+Pre-sets (and future personal settings) are stored in
+`~/.config/tunnel-manager/config.json`; the previous version is kept as
+`config.json.bak` on every save:
+```json
+{
+  "presets": [
+    { "code": "1", "name": "Work", "tunnels": ["db-prod", "redis"] }
+  ]
+}
+```
 
 ## License
 MIT

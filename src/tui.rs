@@ -1,10 +1,16 @@
+mod bundle;
+mod settings_panel;
+
 use crate::config::{Health, Tunnel};
+use crate::settings::Settings;
+use bundle::{BundleOutcome, BundlePopup, run_preset};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use settings_panel::{PanelOutcome, SettingsPanel};
 use std::io;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -215,6 +221,38 @@ fn center_offset(selected: usize, total: usize, height: usize) -> usize {
     selected.saturating_sub(height / 2).min(total.saturating_sub(height))
 }
 
+/// A `pct_x`% x `pct_y`% rectangle centered in `area`, for overlay panels.
+fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
+    let width = (area.width as u32 * pct_x.min(100) as u32 / 100) as u16;
+    let height = (area.height as u32 * pct_y.min(100) as u32 / 100) as u16;
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Open `ti`'s tunnel and verify it right away, so the status summary has
+/// data before the next poll.
+fn open_info(ti: &mut TunnelInfo) -> Result<(), String> {
+    ti.tunnel.open_tunnel()?;
+    let health = ti.tunnel.verify_open();
+    ti.next_check = next_check_deadline(&ti.tunnel, Instant::now());
+    ti.active = health.open;
+    ti.health = Some(health);
+    Ok(())
+}
+
+/// Close `ti`'s tunnel and drop its health state (closed tunnels are not probed).
+fn close_info(ti: &mut TunnelInfo) -> Result<(), String> {
+    ti.tunnel.close_tunnel()?;
+    ti.active = false;
+    ti.health = None;
+    ti.next_check = None;
+    Ok(())
+}
+
 /// Apply the pending field, persist the working copy to ~/.ssh/config and
 /// refresh the tunnel list. Returns true when the edit was saved.
 fn save_edit(tunnels: &mut Vec<TunnelInfo>, selected: &mut usize, es: &mut EditState) -> bool {
@@ -295,6 +333,18 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     let mut is_searching = false;
     let mut search_query = String::new();
     let matcher = SkimMatcherV2::default();
+    // Personal settings (pre-sets) from ~/.config/tunnel-manager/config.json,
+    // edited in the F1 overlay and used by the "b" bundle popup.
+    let settings_path = Settings::path();
+    let mut settings = match Settings::load_from(&settings_path) {
+        Ok(s) => s,
+        Err(e) => {
+            status_msg = format!("{} (starting with empty settings)", e);
+            Settings::default()
+        }
+    };
+    let mut settings_ui: Option<SettingsPanel> = None;
+    let mut bundle_ui: Option<BundlePopup> = None;
 
     while !quit {
         // Verify open tunnels that configure a keepalive interval, each on
@@ -342,12 +392,16 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                 .direction(Direction::Vertical)
                 .constraints(top_constraints)
                 .split(size);
-            let keybinds_text = if is_searching {
+            let keybinds_text = if settings_ui.is_some() {
+                "Settings   (esc/F1 to close)".to_string()
+            } else if bundle_ui.is_some() {
+                "Pre-sets: type a code   (esc to cancel)".to_string()
+            } else if is_searching {
                 format!("Search: {}   (esc to exit)", search_query)
             } else if edit.is_some() {
                 "tab/↑↓: field   enter: next/save   esc: cancel".to_string()
             } else {
-                "↑/↓: move   PgUp/PgDn: jump   f: search   e: edit   o: open   c: close   q: quit"
+                "↑/↓: move   PgUp/PgDn: jump   f: search   e: edit   o: open   c: close   b: bundle   F1: settings   q: quit"
                     .to_string()
             };
             let keybinds = Paragraph::new(keybinds_text).block(Block::default());
@@ -476,6 +530,10 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "default".to_string()),
                 )));
+                if !status_msg.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(format!("Last     : {}", status_msg)));
+                }
                 lines
             } else if status_msg.is_empty() {
                 vec![Line::from("[Future features here]")]
@@ -486,15 +544,37 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                 .wrap(Wrap { trim: true })
                 .block(Block::default().borders(Borders::ALL).title("Status"));
             f.render_widget(placeholder, right_chunks[1]);
+            // Overlays are drawn last, on top of the main screen.
+            if let Some(panel) = &settings_ui {
+                panel.render(f, &settings, &tunnels);
+            }
+            if let Some(popup) = &bundle_ui {
+                popup.render(f, &settings, &tunnels);
+            }
         })?;
         if event::poll(std::time::Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                let mut clear_edit = false;
-                if let Some(es) = edit.as_mut() {
+                if let Some(panel) = settings_ui.as_mut() {
+                    // Settings overlay (F1) owns the keyboard while open
+                    if panel.handle_key(key, &mut settings, &tunnels) == PanelOutcome::Close {
+                        settings_ui = None;
+                    }
+                } else if let Some(popup) = bundle_ui.as_mut() {
+                    // Bundle popup (b): a code opens/closes a whole pre-set
+                    match popup.handle_key(key, &settings) {
+                        BundleOutcome::Stay => {}
+                        BundleOutcome::Cancel => bundle_ui = None,
+                        BundleOutcome::Run(i, mode) => {
+                            bundle_ui = None;
+                            status_msg = run_preset(&mut tunnels, &settings.presets[i], mode);
+                        }
+                    }
+                } else if let Some(es) = edit.as_mut() {
                     // Edit mode: text input + field navigation
+                    let mut clear_edit = false;
                     match key.code {
                         KeyCode::Esc => {
                             status_msg = "Edit cancelled".to_string();
@@ -568,6 +648,17 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                             is_searching = true;
                             search_query.clear();
                         }
+                        KeyCode::F(1) => {
+                            settings_ui = Some(SettingsPanel::new(settings_path.clone()));
+                        }
+                        KeyCode::Char('b') => {
+                            if settings.presets.is_empty() {
+                                status_msg =
+                                    "No pre-sets defined: press F1 to create one".to_string();
+                            } else {
+                                bundle_ui = Some(BundlePopup::new());
+                            }
+                        }
                         KeyCode::Char('e') => {
                             if tunnels.is_empty() {
                                 status_msg = "No tunnels to edit".to_string();
@@ -595,19 +686,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                                 if was_active {
                                     status_msg = format!("Tunnel '{}' already active", name);
                                 } else {
-                                    match tunnels[selected].tunnel.open_tunnel() {
-                                        Ok(_) => {
-                                            // Verify right away so the status
-                                            // summary has data before the next poll.
-                                            let health =
-                                                tunnels[selected].tunnel.verify_open();
-                                            let next_check = next_check_deadline(
-                                                &tunnels[selected].tunnel,
-                                                Instant::now(),
-                                            );
-                                            tunnels[selected].active = health.open;
-                                            tunnels[selected].health = Some(health);
-                                            tunnels[selected].next_check = next_check;
+                                    match open_info(&mut tunnels[selected]) {
+                                        Ok(()) => {
                                             status_msg = format!("Opened tunnel '{}'", name);
                                         }
                                         Err(e) => {
@@ -626,11 +706,8 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
                                 if !was_active {
                                     status_msg = format!("Tunnel '{}' not active", name);
                                 } else {
-                                    match tunnels[selected].tunnel.close_tunnel() {
-                                        Ok(_) => {
-                                            tunnels[selected].active = false;
-                                            tunnels[selected].health = None;
-                                            tunnels[selected].next_check = None;
+                                    match close_info(&mut tunnels[selected]) {
+                                        Ok(()) => {
                                             status_msg = format!("Closed tunnel '{}'", name);
                                         }
                                         Err(e) => {
