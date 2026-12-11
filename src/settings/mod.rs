@@ -248,6 +248,22 @@ mod tests {
     }
 
     #[test]
+    fn test_load_and_save_report_io_errors() {
+        let dir = scratch_dir("io-errors");
+        fs::create_dir_all(dir.join("config.json")).unwrap();
+        // a directory where the file should be: unreadable, not "missing"
+        let err = Settings::load_from(&dir.join("config.json")).unwrap_err();
+        assert!(err.starts_with("Failed to read"), "{}", err);
+        // a regular file where the directory should be: unwritable
+        fs::write(dir.join("blocker"), "x").unwrap();
+        let err = Settings::default()
+            .save_to(&dir.join("blocker/config.json"))
+            .unwrap_err();
+        assert!(err.starts_with("Failed to create"), "{}", err);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn test_next_code_is_progressive() {
         let mut s = Settings::default();
         assert_eq!(s.next_code(), "1");

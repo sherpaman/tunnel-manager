@@ -532,4 +532,128 @@ mod tests {
     fn test_one_line_collapses_whitespace() {
         assert_eq!(one_line("SSH failed [x]:\n  boom\n"), "SSH failed [x]: boom");
     }
+
+    #[test]
+    fn test_partial_code_needs_a_full_match_on_enter() {
+        let s = Settings {
+            presets: vec![preset("db", &[]), preset("web", &[])],
+        };
+        let mut p = BundlePopup::new();
+        assert_eq!(press(&mut p, &s, KeyCode::Char('w')), BundleOutcome::Stay);
+        assert_eq!(p.selected, 1, "partial match selects the candidate");
+        assert_eq!(press(&mut p, &s, KeyCode::Enter), BundleOutcome::Stay);
+        assert!(p.error.as_deref().unwrap().contains("'w'"));
+        press(&mut p, &s, KeyCode::Backspace);
+        assert!(p.typed.is_empty() && p.error.is_none());
+        // with nothing typed, enter runs the highlighted pre-set
+        assert_eq!(press(&mut p, &s, KeyCode::Enter), BundleOutcome::Run(1, BundleMode::Open));
+    }
+
+    #[test]
+    fn test_run_preset_reports_failures() {
+        // believed open, but there is no control socket: close fails locally
+        let mut tunnels = vec![ti("definitely_nonexistent_tunnel_bundle", Some(1), true)];
+        let p = preset("1", &["definitely_nonexistent_tunnel_bundle"]);
+        let msg = run_preset(&mut tunnels, &p, BundleMode::Close);
+        assert!(msg.contains("closed 0"), "{}", msg);
+        assert!(msg.contains("failed: definitely_nonexistent_tunnel_bundle:"), "{}", msg);
+        assert!(!msg.contains('\n'), "status line must be one line: {}", msg);
+        assert!(tunnels[0].active, "state unchanged on failure");
+    }
+
+    #[test]
+    fn test_member_style_colors() {
+        let tunnels = vec![
+            ti("open", Some(1), true),
+            ti("blocked", Some(1), false),
+            ti("free", Some(2), false),
+        ];
+        assert_eq!(member_style(&tunnels, "open").fg, Some(Color::Green));
+        assert_eq!(member_style(&tunnels, "blocked").fg, Some(Color::Yellow));
+        assert_eq!(member_style(&tunnels, "free").fg, Some(Color::Gray));
+        assert_eq!(member_style(&tunnels, "ghost").fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn test_preset_line_highlight_per_mode() {
+        let tunnels = vec![
+            ti("db", Some(5432), false),
+            ti("db-staging", Some(5432), true),
+            ti("web", Some(8080), true),
+            ti("cache", Some(6379), false),
+        ];
+        let head = |p: &Preset, mode| preset_line(p, &tunnels, false, 4, mode).spans[1].style.fg;
+        let blocked = preset("1", &["db", "web"]);
+        let all_open = preset("2", &["web", "db-staging"]);
+        let none_open = preset("3", &["cache"]);
+        // opening: yellow when a member collides with an open tunnel
+        assert_eq!(head(&blocked, BundleMode::Open), Some(Color::Yellow));
+        assert_eq!(head(&all_open, BundleMode::Open), Some(Color::Green));
+        assert_eq!(head(&none_open, BundleMode::Open), None);
+        // closing: green when there is something to close, dimmed otherwise
+        assert_eq!(head(&blocked, BundleMode::Close), Some(Color::Green));
+        assert_eq!(head(&none_open, BundleMode::Close), Some(Color::DarkGray));
+        // selection marker and bold
+        let line = preset_line(&blocked, &tunnels, true, 4, BundleMode::Open);
+        assert_eq!(line.spans[0].content, "> ");
+        assert!(line.spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(preset_line(&preset("4", &[]), &tunnels, false, 4, BundleMode::Open)
+            .to_string()
+            .contains("(no tunnels)"));
+    }
+
+    #[test]
+    fn test_render_open_mode_shows_conflicts_in_yellow() {
+        use crate::tui::{buffer_rows, fg_of, render_buffer};
+        let tunnels = vec![ti("db", Some(5432), false), ti("db-staging", Some(5432), true)];
+        let s = Settings {
+            presets: vec![preset("1", &["db-staging"]), preset("2", &["db", "ghost"])],
+        };
+        let mut p = BundlePopup::new();
+        press(&mut p, &s, KeyCode::Down);
+        let buf = render_buffer(100, 30, |f| p.render(f, &s, &tunnels));
+        let text = buffer_rows(&buf).join("\n");
+        assert!(text.contains("Open pre-set"), "{}", text);
+        assert!(text.contains("[1] P1") && text.contains("> [2] P2"), "{}", text);
+        assert!(text.contains("db: local port 5432 in use by open tunnel 'db-staging'"), "{}", text);
+        assert!(text.contains("ghost: not found in ~/.ssh/config"), "{}", text);
+        assert_eq!(fg_of(&buf, "[2] P2"), Some(Color::Yellow));
+        assert_eq!(fg_of(&buf, "[1] P1"), Some(Color::Green));
+    }
+
+    #[test]
+    fn test_render_close_mode_lists_what_will_close() {
+        use crate::tui::{buffer_rows, render_buffer};
+        let tunnels = vec![ti("db", Some(5432), true), ti("web", Some(80), false)];
+        let s = Settings {
+            presets: vec![preset("1", &["db", "web"]), preset("2", &["web"])],
+        };
+        let mut p = BundlePopup::new();
+        press(&mut p, &s, KeyCode::Tab);
+        let text = buffer_rows(&render_buffer(100, 30, |f| p.render(f, &s, &tunnels))).join("\n");
+        assert!(text.contains("Close pre-set") && text.contains("Will close: db"), "{}", text);
+        press(&mut p, &s, KeyCode::Down);
+        let text = buffer_rows(&render_buffer(100, 30, |f| p.render(f, &s, &tunnels))).join("\n");
+        assert!(text.contains("No tunnel of this pre-set is open"), "{}", text);
+    }
+
+    #[test]
+    fn test_render_survives_small_terminals_and_long_lists() {
+        use crate::tui::{buffer_rows, render_buffer};
+        let tunnels = vec![ti("db", Some(5432), false)];
+        let codes: Vec<String> = (1..=40).map(|i| i.to_string()).collect();
+        let s = Settings {
+            presets: codes.iter().map(|c| preset(c, &["db"])).collect(),
+        };
+        let mut p = BundlePopup::new();
+        for _ in 0..30 {
+            press(&mut p, &s, KeyCode::Down);
+        }
+        // the selection stays visible while scrolling a long list
+        let text = buffer_rows(&render_buffer(100, 30, |f| p.render(f, &s, &tunnels))).join("\n");
+        assert!(text.contains("> [31] P31"), "{}", text);
+        for (w, h) in [(1, 1), (10, 4), (20, 8)] {
+            render_buffer(w, h, |f| p.render(f, &s, &tunnels));
+        }
+    }
 }

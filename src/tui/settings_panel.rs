@@ -846,4 +846,195 @@ mod tests {
         assert_eq!(s.presets.len(), 1);
         assert!(!path.exists(), "nothing saved on validation failure");
     }
+
+    fn ctrl_s() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+    }
+
+    fn work() -> Settings {
+        Settings {
+            presets: vec![Preset {
+                code: "1".to_string(),
+                name: "Work".to_string(),
+                tunnels: vec!["db".to_string(), "ghost".to_string()],
+            }],
+        }
+    }
+
+    /// A settings path that cannot be written: its parent is a regular file.
+    fn unwritable_path(name: &str) -> PathBuf {
+        let blocker = scratch_path(name);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "not a directory").unwrap();
+        blocker.join("config.json")
+    }
+
+    #[test]
+    fn test_f1_closes_except_while_editing() {
+        let tunnels = sample();
+        let mut s = Settings::default();
+        let mut p = SettingsPanel::new(scratch_path("f1"));
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Char('n')), &mut s, &tunnels);
+        // unsaved edits are protected from an accidental F1
+        assert_eq!(p.handle_key(key(KeyCode::F(1)), &mut s, &tunnels), PanelOutcome::Stay);
+        assert!(p.editor.is_some());
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+        assert_eq!(p.handle_key(key(KeyCode::F(1)), &mut s, &tunnels), PanelOutcome::Close);
+    }
+
+    #[test]
+    fn test_failed_write_keeps_settings_and_editor() {
+        let tunnels = sample();
+        let path = unwritable_path("unwritable-save");
+        let mut s = Settings::default();
+        let mut p = SettingsPanel::new(path.clone());
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Char('n')), &mut s, &tunnels);
+        type_str(&mut p, &mut s, &tunnels, "Work");
+        p.handle_key(ctrl_s(), &mut s, &tunnels);
+        let ed = p.editor.as_ref().expect("editor stays open");
+        assert!(ed.error.as_deref().unwrap().contains("Failed to create"), "{:?}", ed.error);
+        assert!(s.presets.is_empty(), "memory only changes once the file is written");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_failed_delete_keeps_the_preset() {
+        let tunnels = sample();
+        let path = unwritable_path("unwritable-delete");
+        let mut s = work();
+        let mut p = SettingsPanel::new(path.clone());
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Delete), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Char('y')), &mut s, &tunnels);
+        assert_eq!(s, work());
+        assert!(matches!(p.message, Some(Err(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn test_editor_field_cycling() {
+        let tunnels = sample();
+        let mut s = work();
+        let mut p = SettingsPanel::new(scratch_path("fields"));
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels); // edit -> Tunnels
+        let field = |p: &SettingsPanel| p.editor.as_ref().unwrap().field;
+        assert_eq!(field(&p), Field::Tunnels);
+        p.handle_key(key(KeyCode::Tab), &mut s, &tunnels);
+        assert_eq!(field(&p), Field::Code);
+        p.handle_key(key(KeyCode::BackTab), &mut s, &tunnels);
+        assert_eq!(field(&p), Field::Tunnels);
+        p.handle_key(key(KeyCode::BackTab), &mut s, &tunnels);
+        assert_eq!(field(&p), Field::Name);
+        // typing only edits the focused text field
+        type_str(&mut p, &mut s, &tunnels, "ad");
+        assert_eq!(p.editor.as_ref().unwrap().draft.name, "Workad");
+        assert_eq!(p.editor.as_ref().unwrap().draft.tunnels.len(), 2);
+        // Down from the tunnel list's last entry stays put; Up from the first
+        // goes back to the name
+        p.handle_key(key(KeyCode::Down), &mut s, &tunnels);
+        for _ in 0..5 {
+            p.handle_key(key(KeyCode::Down), &mut s, &tunnels);
+        }
+        assert_eq!(p.editor.as_ref().unwrap().tunnel_sel, 1);
+        p.handle_key(key(KeyCode::Up), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Up), &mut s, &tunnels);
+        assert_eq!(field(&p), Field::Name);
+        // esc discards
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+        assert!(p.editor.is_none());
+        assert_eq!(s, work());
+    }
+
+    #[test]
+    fn test_picker_navigation_is_clamped() {
+        let tunnels = sample();
+        let mut s = Settings::default();
+        let mut p = SettingsPanel::new(scratch_path("picker"));
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Char('n')), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels); // -> Tunnels
+        p.handle_key(key(KeyCode::Char('a')), &mut s, &tunnels);
+        let sel = |p: &SettingsPanel| p.editor.as_ref().unwrap().picker.as_ref().unwrap().selected;
+        for _ in 0..10 {
+            p.handle_key(key(KeyCode::Down), &mut s, &tunnels);
+        }
+        assert_eq!(sel(&p), tunnels.len() - 1);
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels); // adds "remote"
+        assert_eq!(p.editor.as_ref().unwrap().draft.tunnels, vec!["remote"]);
+        // filter with no match: enter is a no-op
+        p.handle_key(key(KeyCode::Char('a')), &mut s, &tunnels);
+        type_str(&mut p, &mut s, &tunnels, "zzz");
+        assert_eq!(sel(&p), 0);
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        assert!(p.editor.as_ref().unwrap().picker.is_some());
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+        assert!(p.editor.as_ref().unwrap().picker.is_none());
+        assert_eq!(p.editor.as_ref().unwrap().draft.tunnels, vec!["remote"]);
+    }
+
+    #[test]
+    fn test_port_label() {
+        let mut t = ti("x", Some(8080)).tunnel;
+        assert_eq!(port_label(&t), ":8080");
+        t.is_remote_forward = true;
+        assert_eq!(port_label(&t), "remote :8080");
+        t.local_port = None;
+        assert_eq!(port_label(&t), "remote fwd");
+    }
+
+    fn render_text(p: &SettingsPanel, s: &Settings, tunnels: &[TunnelInfo]) -> String {
+        use crate::tui::{buffer_rows, render_buffer};
+        buffer_rows(&render_buffer(120, 30, |f| p.render(f, s, tunnels))).join("\n")
+    }
+
+    #[test]
+    fn test_render_views() {
+        use crate::tui::{fg_of, render_buffer};
+        let mut tunnels = sample();
+        tunnels[1].active = true; // db-staging holds 5432: "db" is blocked
+        let mut s = work();
+        let mut p = SettingsPanel::new(scratch_path("render"));
+
+        let text = render_text(&p, &s, &tunnels);
+        assert!(text.contains("Pre-set lists") && text.contains("[1] Work"), "{}", text);
+        assert!(text.contains("esc/F1: close"), "{}", text);
+
+        // list view: the pre-set with a blocked member is yellow
+        p.handle_key(key(KeyCode::Enter), &mut s, &tunnels);
+        let buf = render_buffer(120, 30, |f| p.render(f, &s, &tunnels));
+        assert_eq!(fg_of(&buf, "[1] Work"), Some(Color::Yellow));
+
+        // delete confirmation prompt
+        p.handle_key(key(KeyCode::Char('d')), &mut s, &tunnels);
+        assert!(render_text(&p, &s, &tunnels).contains("Delete pre-set [1] Work?"));
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+
+        // editor: members with their state
+        p.handle_key(key(KeyCode::Char('e')), &mut s, &tunnels);
+        let text = render_text(&p, &s, &tunnels);
+        assert!(text.contains("Edit pre-set [1]"), "{}", text);
+        assert!(text.contains("port in use by open tunnel 'db-staging'"), "{}", text);
+        assert!(text.contains("not found in ~/.ssh/config"), "{}", text);
+
+        // picker: candidates colliding with a member are flagged
+        p.handle_key(key(KeyCode::Char('a')), &mut s, &tunnels);
+        let buf = render_buffer(120, 30, |f| p.render(f, &s, &tunnels));
+        let text = crate::tui::buffer_rows(&buf).join("\n");
+        assert!(text.contains("Add tunnel to 'Work'"), "{}", text);
+        assert!(text.contains("port used by 'db' in this list"), "{}", text);
+        assert_eq!(fg_of(&buf, "db-staging"), Some(Color::Red));
+
+        // tiny terminals must not panic in any view
+        for (w, h) in [(1, 1), (12, 5), (30, 8)] {
+            render_buffer(w, h, |f| p.render(f, &s, &tunnels));
+        }
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+        p.handle_key(key(KeyCode::Esc), &mut s, &tunnels);
+        for (w, h) in [(1, 1), (12, 5), (30, 8)] {
+            render_buffer(w, h, |f| p.render(f, &s, &tunnels));
+        }
+    }
 }

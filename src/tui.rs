@@ -815,9 +815,73 @@ pub fn run_tui(mut tunnels: Vec<TunnelInfo>) -> io::Result<()> {
     Ok(())
 }
 
+/// Test support: draw with `draw` on a `width` x `height` in-memory terminal
+/// and return the resulting buffer, for render tests of the TUI panels.
+#[cfg(test)]
+fn render_buffer(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> ratatui::buffer::Buffer {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    term.draw(draw).unwrap();
+    term.backend().buffer().clone()
+}
+
+/// Test support: the buffer's rows as strings (one cell per char).
+#[cfg(test)]
+fn buffer_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf.get(x, y).symbol()).collect())
+        .collect()
+}
+
+/// Test support: foreground color of the first cell of `text` in `buf`.
+#[cfg(test)]
+fn fg_of(buf: &ratatui::buffer::Buffer, text: &str) -> Option<Color> {
+    buffer_rows(buf).iter().enumerate().find_map(|(y, row)| {
+        let byte = row.find(text)?;
+        let x = row[..byte].chars().count() as u16;
+        Some(buf.get(x, y as u16).fg)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- overlay geometry ---
+
+    #[test]
+    fn test_centered_rect() {
+        let area = Rect::new(0, 0, 100, 40);
+        assert_eq!(centered_rect(80, 50, area), Rect::new(10, 10, 80, 20));
+        // offset areas stay inside their parent
+        let inner = Rect::new(5, 3, 20, 10);
+        let r = centered_rect(50, 50, inner);
+        assert_eq!(r, Rect::new(10, 5, 10, 5));
+        // percentages are capped at 100 and tiny areas never underflow
+        assert_eq!(centered_rect(200, 200, inner), inner);
+        assert_eq!(centered_rect(70, 60, Rect::new(0, 0, 1, 1)).width, 0);
+    }
+
+    // --- open/close helpers keep state on failure ---
+
+    #[test]
+    fn test_close_info_failure_leaves_state_untouched() {
+        // no control socket: ssh -O exit fails without touching the network
+        let mut ti = info("definitely_nonexistent_tunnel_close_info");
+        ti.active = true;
+        ti.next_check = Some(Instant::now());
+        assert!(close_info(&mut ti).is_err());
+        assert!(ti.active);
+        assert!(ti.next_check.is_some());
+    }
+
+    #[test]
+    fn test_open_info_failure_leaves_state_untouched() {
+        let mut ti = info("definitely_nonexistent_tunnel_host_open_info");
+        assert!(open_info(&mut ti).is_err());
+        assert!(!ti.active);
+        assert!(ti.health.is_none());
+        assert!(ti.next_check.is_none());
+    }
 
     fn editing_tunnel() -> EditState {
         let t = Tunnel {
